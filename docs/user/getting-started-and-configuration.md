@@ -20,19 +20,11 @@ A version can be pinned with `github:speakeasy-api/kit@VERSION`, where `VERSION`
 
 ### Linux runtime libraries
 
-Linux builds load ALSA/PulseAudio libraries only when voice is started. Ordinary
-Kit commands and the TUI do not require audio libraries or devices. The GNU
-binary needs the standard C/C++ runtime libraries (`libstdc++6` on Debian/Ubuntu).
+The GNU binary needs the standard C/C++ runtime libraries (`libstdc++6` on
+Debian/Ubuntu).
 
-For voice, install `libpulse0` for PulseAudio (including PipeWire's PulseAudio
-compatibility service), or `libasound2` on Debian 12 / `libasound2t64` on Ubuntu
-24.04 for ALSA. A working audio service/device and microphone and speaker access
-are also required. If audio libraries or usable devices are missing, `/voice on`
-fails locally before creating a subscription call. See [Native voice](native-voice.md)
-for setup and controls; using the packaged binary does not require build tools.
-
-Use the packaged binary when you need the terminal client or voice. The container
-images are headless: they omit the terminal client, voice, and audio libraries.
+Use the packaged binary when you need the terminal client. The container
+images are headless and omit the terminal client.
 Debian flavors include `libstdc++6`; Alpine includes `libstdc++`. The Alpine container is a separate
 dynamically linked musl build, not a fully static binary for arbitrary
 distributions or `scratch`. The release workflow publishes x86-64 and arm64 GNU Linux
@@ -62,6 +54,18 @@ Kit refreshes your credentials automatically. Subscription connections are manag
 automatically and require no additional configuration. Kit retries temporary failures
 when it is safe to do so; if a request fails, it reports the error rather than risk
 silently repeating an accepted request.
+
+Run `/effort` in the TUI to see the reasoning levels Kit supports for the selected
+subscription model. For example, if the picker lists `xhigh`, use `/effort xhigh`
+or pass `--reasoning-effort xhigh` on the command line. When the catalog omits
+reasoning levels, Kit offers `low`, `medium`, and `high`. If the model lists no
+levels, use `default`. If a different model rejects your selection, run
+`/effort default` before switching models. If the picker lists `wire:default`,
+that selects a literal model level named `default` rather than omitting the setting.
+
+If Kit cannot confirm a saved catalog-only level when you resume a session, it
+uses the provider default for that attachment. The saved level remains available
+for the next resume. Use `/effort` to select a different level for the session.
 
 Use `kit auth status openai` with the same credential-store options to check the credential.
 
@@ -96,7 +100,7 @@ capabilities from the authenticated Anthropic Models API rather than a fixed
 model list. If discovery is unavailable, an explicitly selected model remains
 usable with default reasoning; Kit does not guess its context limit. Responses
 have an output limit of at most 16,384 tokens, capped by the model's advertised
-maximum when available. Leave `reasoning_effort` unset for the provider default,
+maximum when available. Set `reasoning_effort = "default"` for the provider default,
 or select `low`, `medium`, or `high` when discovery confirms support. Logout deletes the locally
 saved key; revoke it in Claude Console to disable it remotely. An environment key remains active after logout.
 
@@ -121,8 +125,8 @@ saved key. Do not put API keys in command-line arguments or `config.toml`.
 
 Use direct Gemini model IDs with `--model` (for example, `gemini-2.5-pro`), not
 OpenRouter's `google/…` IDs. Kit discovers available `generateContent` models
-and context limits from the authenticated Gemini Models API. Leave
-`reasoning_effort` unset for the provider default when a model's supported
+and context limits from the authenticated Gemini Models API. Set
+`reasoning_effort = "default"` for the provider default when a model's supported
 levels are unknown; explicit `low`, `medium`, and `high` settings are validated
 by model support (for example, `gemini-3-pro-preview` accepts `low` and `high`,
 not `medium`). Logout deletes the locally saved key; revoke it in Google AI
@@ -229,6 +233,21 @@ Without an ID, `--resume` opens the same workspace-scoped, newest-first picker a
 
 If a dead process left a stale session lock, `--force` can accompany either form of `--resume`. With the picker, it applies only to the selected session and never takes over a lock held by a live process. Use it only with `--resume`; it is not a general overwrite option. See [session locks and recovery](tui-and-sessions.md#session-locks---resume-and---force).
 
+### Use Ultra and Persistent together or separately
+
+For a task with independent parts and a result to verify, start Kit with both modes:
+
+```sh
+kit tui --ultra --persistent
+```
+
+- **Ultra** asks the agent to delegate independent work in parallel, request independent review for consequential changes, and check the results before answering. Simple tasks can stay with the main agent.
+- **Persistent** keeps looking for worthwhile improvements within your instructions. Give Kit a goal without having to choose a starting task. Before each assignment, a fresh subagent reviews your instructions and a short history of outcomes, including unsuccessful attempts. Older entries drop out as the history fills. This subagent can list files, search and read text, and view images. It cannot edit files, run commands, or delegate work. Kit shows the next assignment and why it matters, or explains why the run stopped. There’s no fixed number of assignments, so usage can continue until you intervene. In the TUI, `/pursue [goal]` enables this mode and starts work immediately.
+
+Both modes can increase usage. Leave reasoning effort unset or use `/effort auto` to allow mode hints. Kit can then use a subscription model’s advertised Persistent setting or preferred multi-agent effort, or request high reasoning on compatible Anthropic and Gemini models for Ultra. Use `/effort default` to keep the provider default or choose an explicit level to override hints. The same coordination and follow-up rules apply either way.
+
+Set top-level `ultra = true` or `persistent = true` in `~/.kit/config.toml` for new sessions. Both default to `false`. The `tui`, `prompt`, `acp`, and `serve` commands accept either flag, including `--ultra=false` and `--persistent=false` to override configuration. On resume, explicit flags override the corresponding saved settings for that launch. Saved settings take precedence over TOML. In the TUI, use `/ultra` and `/persistent` to toggle each mode or append `on` or `off`.
+
 ### One-shot automation with `kit prompt`
 
 Run one prompt and exit:
@@ -258,6 +277,8 @@ kit serve --remote-acp --no-a2a --no-stdio --http 0.0.0.0:8081 # daemon
 ```
 
 Without `--a2a` (or its `--http` alias), `serve` binds an available loopback port. Remote ACP v1 and v2 negotiate on the standard `/acp` endpoint; `/acp/v2` is an explicit v2-only alias. Both routes use the same HTTP listener, bearer-token policy, and HTTP/SSE or WebSocket transports. The `kit serve` stdio connection defaults to ACP v1; the hidden `--stdio-protocol-version 2` flag selects v2 for that connection only. Stdout remains reserved for ACP, so local stdio and remote ACP can run together. Add `--no-stdio` for a foreground daemon that does not depend on stdin; this option requires `--remote-acp`. SIGINT and, on Unix, SIGTERM interrupt active ACP sessions and allow about five seconds for cleanup before shutdown.
+
+By default, a root ACP session can report idle while a background tool is still running. If your client stops the server when a prompt finishes, use `kit serve --structured-completion`. For client-initiated ACP prompts, Kit waits for background tools and the follow-up turns that process their results before reporting successful completion. Autonomous turns, such as those started by MCP events, can still report idle with background work in progress.
 
 Add `--server-credential-file /private/token` to require the file's single bearer token for every request on the HTTP listener. A non-loopback daemon must not be exposed without authentication and suitable network controls. Use `kit acp` when the host needs only ACP on stdio and no HTTP listener. Select the wire version explicitly with `--protocol-version 1|2`; omitting it defaults to ACP v1:
 
@@ -327,10 +348,10 @@ A representative configuration is:
 root = "/path/to/project"
 provider = "openai-subscription" # or "openrouter" or "speakeasy"
 model = "gpt-5.4"
-reasoning_effort = "medium" # low, medium, or high
+reasoning_effort = "medium" # choose a level listed by /effort
 a2a = "127.0.0.1:7331"
 capture_error_spans = false # optional local context in fatal error logs
-skill_poll_interval_seconds = 5 # 0 disables live skill catalog polling
+skill_poll_interval_seconds = 60 # 0 disables live catalog updates
 otel_endpoint = "http://localhost:4317"
 otel_protocol = "grpc" # grpc, http/protobuf, or http/json
 otel_capture_message_content = false
@@ -341,9 +362,6 @@ otel_message_content_max_bytes = 16384
 mcp_config = "/path/to/mcp.json"
 credential_store = "file" # "memory", "keychain", or "file"
 credential_dir = "/path/to/private/credentials"
-
-[experimental]
-voice = false # opt in to native TUI voice with true
 
 [acp.review]
 command = "review-agent"
@@ -375,8 +393,6 @@ rev = "main"
 subdir = "agent-plugins/example"
 ```
 
-`experimental.voice` enables experimental native voice in the TUI. It defaults to `false` when the table or key is absent and accepts only TOML booleans (`true` or `false`), not strings or numbers. Enable it with `kit config set experimental.voice true`; disable it with `kit config set experimental.voice false` or remove it with `kit config unset experimental.voice`. The TUI snapshots this setting at startup; restart the TUI after changing it. Enabling the setting only makes the controls available: it does not connect a paid session or start microphone capture. Use `/voice on` explicitly to connect or resume capture, `/voice mute` to pause capture, and `/voice off` to end the call. When disabled, voice completion/help is hidden and local `/voice` commands are rejected. See [Native Voice](native-voice.md) for requirements and usage.
-
 `root`, `provider`, `model`, and credential settings apply to all four runtime commands. Subagent model aliases and explicit-override allowlists are scoped by fully qualified harness under `[subagent.harnesses."acp.name"]`. Omitting `allow_model_overrides` permits all explicit model selections accepted by that harness; an empty list disables explicit model overrides. This policy does not restrict the harness's inherited or default model.
 
 `a2a` applies to `serve` and `tui`. Configured plugins can provide MCP servers without `mcp_config`; supported `stdio` and `streamable-http` declarations are registered, while `sse` declarations are skipped with a stderr diagnostic. MCP servers merge by name in this order: plugins, configured `mcp_config`, `<canonical-root>/.mcp.json`, then `--mcp-config`. Higher layers replace whole conflicts while preserving non-conflicting lower entries; live removal reveals the next lower layer. Plugin data is stored under `<config-directory>/plugin-data/<plugin-manifest-name>`. See [Agent Plugins](agent-plugins.md) for placeholders, collision rules, and ACP child behavior. `otel_endpoint` enables OTLP export of AgentKit's GenAI trace spans. `otel_protocol` accepts exactly `grpc`, `http/protobuf`, or `http/json`; gRPC is the default. For either HTTP protocol, Kit appends `/v1/traces` to a base endpoint unless it already ends with that path. `credential_store` selects one backend for model providers and MCP and defaults to `memory`; selecting `file` requires `credential_dir`, while a credential directory is invalid with `memory` or `keychain`. Memory credentials are process-local and are not shared with the TUI server process or nested Kit children. Standalone provider login requires persistent `keychain` or `file` storage. ACP profiles are direct executable-and-argument configurations, not shell command strings. `[subagent].harness` must name an available fully qualified profile such as `acp.review`; otherwise startup reports `unknown subagent ACP harness`. When no subagent harness is selected, the built-in `acp.kit` profile is used.
@@ -393,6 +409,7 @@ threshold_percent = 55
 max_context_tokens = 200000
 precompute_margin_percent = 10
 precompute_margin_tokens = 20000
+precompute_timeout_seconds = 300
 ```
 
 Or save the trigger settings with:
@@ -408,6 +425,7 @@ kit config set compaction.max_context_tokens 200000
 | `max_context_tokens` | Unset (no token ceiling) | Positive integer |
 | `precompute_margin_percent` | `10` | Integer from 0 through 100; percentage points of the full context window |
 | `precompute_margin_tokens` | `20000` | Nonnegative integer |
+| `precompute_timeout_seconds` | `300` | Integer from 1 through 3600; seconds per background preparation attempt |
 
 Omitting the table keeps these defaults. Partial tables inherit omitted defaults. Use `kit config unset compaction.max_context_tokens` to remove the token ceiling. Unknown keys in this table are ignored for compatibility across Kit versions. Invalid values for known settings prevent runtime startup; the config editor saves TOML without validating the policy. Reading configuration never rewrites the file.
 
@@ -477,7 +495,7 @@ The main built-in defaults are:
 | `serve`/`tui` A2A address | an available loopback port |
 | subagent harness | `acp.kit` |
 
-For example, with `model = "gpt-5.4"` in TOML, `kit prompt --model anthropic/claude-sonnet-4 ...` uses the CLI model. Omitting both CLI and TOML model selections uses `gpt-5.4`. The same CLI-over-TOML rule applies to `reasoning_effort` on `serve`, `acp`, `prompt`, and `tui`. Use `--reasoning-effort default` to override a configured value and leave effort unset. This preserves provider defaults, including `OPENROUTER_REASONING_EFFORT`. Environment variables used by a provider supply credentials or provider adapter settings; they do not change CLI-over-TOML precedence.
+For example, with `model = "gpt-5.4"` in TOML, `kit prompt --model anthropic/claude-sonnet-4 ...` uses the CLI model. Omitting both CLI and TOML model selections uses `gpt-5.4`. The same CLI-over-TOML rule applies to `reasoning_effort` on `serve`, `acp`, `prompt`, and `tui`. Use `--reasoning-effort auto` to allow mode hints or `--reasoning-effort default` to suppress them and leave the provider request effort unset. This preserves provider defaults, including `OPENROUTER_REASONING_EFFORT`. Environment variables used by a provider supply credentials or provider adapter settings; they do not change CLI-over-TOML precedence.
 
 ## Project instructions from `AGENTS.md`
 
@@ -512,15 +530,17 @@ Kit retains up to 256 skill entries and 256 KiB of metadata per server. MCP skil
 
 ### Invoke a skill with a slash command
 
-In the TUI or an ACP client, enter `/name` to load a skill by name. Append optional task details, for example `/release-notes focus on user-facing fixes`. Kit loads the latest skill instructions when you invoke the command. Skill commands that collide with `/compact` or Kit’s local commands (`/voice`, `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/agents`, `/login`, and `/usage`) are hidden; use the `skill` tool to load those skills instead. Unknown or removed skill commands are sent as ordinary prompts; Kit does not reuse their old instructions.
+In the TUI or an ACP client, enter `/name` to load a skill by name. Append optional task details, for example `/release-notes focus on user-facing fixes`. Kit loads the latest skill instructions when you invoke the command. Skill commands that collide with `/compact` or Kit’s local commands (`/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/ultra`, `/persistent`, `/agents`, `/login`, and `/usage`) are hidden; use the `skill` tool to load those skills instead. Unknown or removed skill commands are sent as ordinary prompts; Kit does not reuse their old instructions.
 
-Kit checks for skill catalog changes every five seconds in live sessions, including additions and removals in local path plugins. Polling reuses previously resolved Git plugin revisions rather than contacting their remotes on every interval. Invoke a skill or send a prompt to refresh mutable Git revisions; newly configured Git sources are resolved when discovered. To change the polling interval, set `skill_poll_interval_seconds` in `~/.kit/config.toml`:
+Kit watches local skills, path plugins, and MCP configuration while a session is open. Sessions sharing a runtime share the watches. Kit groups rapid edits, then updates the catalog in the background. Ordinary prompts use the latest published catalog. Slash commands check the source before expansion.
+
+Kit also checks for missed events every 60 seconds by default. If a watch cannot start, Kit retries within five seconds. Mutable Git revisions are checked on the first refresh after a minute has elapsed. To change the periodic interval, set `skill_poll_interval_seconds` in `~/.kit/config.toml`:
 
 ```toml
-skill_poll_interval_seconds = 5
+skill_poll_interval_seconds = 60
 ```
 
-The value must be a non-negative integer number of seconds. Set it to `0` to disable polling after the initial skill catalog is sent; start or resume a session to refresh its command menu when polling is disabled. Skill invocation still reads current instructions. Polling applies only to live sessions, not one-shot prompts.
+The value must be a non-negative integer number of seconds. Set it to `0` to disable background updates after the initial skill catalog is sent; start or resume a session to refresh its command menu when polling is disabled. Skill invocation still reads current instructions. Polling applies only to live sessions, not one-shot prompts.
 
 ## Troubleshoot startup and configuration
 
@@ -533,18 +553,32 @@ The value must be a non-negative integer number of seconds. Set it to `0` to dis
 
 ### Provider request budget
 
-`kit prompt --request-budget-seconds 300 "..."` gives each logical provider
-request a total 300-second budget, including retries, backoff, and streamed
-response reads. The global CLI option overrides `request_budget_seconds = 300`
-in `~/.kit/config.toml`. Accepted values are integer seconds
-from 1 through 3600; omission preserves the 60-second default. Stream idle
-and attempt timeouts remain 30 seconds.
-This applies to the resilient OpenRouter and Speakeasy completions paths, not
-the OpenAI subscription transport. It does not extend an external container
-or task deadline.
+By default, Kit backs off and retries failed inference requests without a time
+limit, including HTTP errors such as 429 and 530. Each attempt may incur
+provider charges even if you see no output. If the provider keeps
+rejecting the request, cancel it and check your credentials, quota, and model
+selection. In Persistent mode, Kit retries failed Discovery sessions and invalid
+decisions without repeating the preceding worker’s actions.
 
-Native Kit ACP children and the TUI server inherit this request budget for new
-and resumed sessions; their local TOML cannot override it.
+After a disconnect, the CLI and ACP v2 can replace partial model output in the
+same turn. Legacy ACP v1 stops if it has already published visible output
+because it cannot retract that output.
+
+Use `kit prompt --request-budget-seconds 300 "..."` to limit each provider
+request to 300 seconds including retries, backoff, and streamed response reads.
+Set `request_budget_seconds = 300` in `~/.kit/config.toml` for a persistent
+limit (1–3600 seconds). The CLI takes precedence; `--request-budget-seconds unbounded`
+overrides a configured limit. External task deadlines still apply.
+
+The TUI server and built-in Kit ACP children inherit this choice. If you specify
+a Kit executable in `[acp.kit]`, the child inherits numeric limits. When the
+parent is unbounded, Kit passes a 60-second limit to that child because older
+Kit versions accept only numeric limits.
+
+Foreground compaction and context recovery use the configured request budget,
+or 120 seconds when inference is unbounded. Background preparation has a
+separate timeout of 300 seconds per attempt. To change it, set
+`compaction.precompute_timeout_seconds` in [compaction configuration](#configure-automatic-compaction).
 
 ### Experimental evaluations
 

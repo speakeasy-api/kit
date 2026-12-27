@@ -130,7 +130,7 @@ fn detect(
         .any(|p| p.as_os_str().to_string_lossy().ends_with(".app"))
     {
         return Err(refuse(
-            "Kit is inside a desktop app. Update the Kit app, not its bundled executable.",
+            "Kit is inside a desktop app. Update the desktop app, not its bundled executable.",
         ));
     }
     if Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists() {
@@ -428,7 +428,7 @@ mod tests {
         assert!(detect(&executable, Some(root.path()), false, None).is_err());
         assert!(
             detect(
-                Path::new("/Applications/Kit.app/Contents/MacOS/kit"),
+                Path::new("/Applications/Host.app/Contents/MacOS/kit"),
                 None,
                 true,
                 None

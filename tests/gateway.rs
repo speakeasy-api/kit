@@ -38,15 +38,10 @@ impl Fixture {
         fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
         fs::create_dir(home.path().join(".kit")).unwrap();
-        fs::write(
-            home.path().join(".kit/config.toml"),
-            "provider = \"openrouter\"\nmodel = \"test/model\"\ncredential_store = \"memory\"\n",
-        )
-        .unwrap();
         let credential = home.path().join("token");
         fs::write(&credential, TOKEN).unwrap();
         fs::set_permissions(&credential, fs::Permissions::from_mode(0o600)).unwrap();
-        Self {
+        let fixture = Self {
             home,
             root,
             credential,
@@ -56,7 +51,18 @@ impl Fixture {
                 .timeout(WAIT)
                 .build()
                 .unwrap(),
-        }
+        };
+        // Most gateway fixtures control each foreground request individually.
+        fixture.configure_titles(false);
+        fixture
+    }
+
+    fn configure_titles(&self, enabled: bool) {
+        fs::write(
+            self.home.path().join(".kit/config.toml"),
+            format!("provider = 'openrouter'\nmodel = 'test/model'\ncredential_store = 'memory'\n[titles]\nenabled = {enabled}\n"),
+        )
+        .unwrap();
     }
 
     fn command(&self) -> Command {
@@ -65,6 +71,7 @@ impl Fixture {
             .env_clear()
             .env("HOME", self.home.path())
             .env("PATH", "/usr/bin:/bin")
+            .env("TOKIO_WORKER_THREADS", "2")
             .env("OPENROUTER_API_KEY", "unused-local-test-key")
             // Any accidental inference call must fail locally, not reach a paid service.
             .env("OPENROUTER_BASE_URL", &self.provider_url)
@@ -750,31 +757,29 @@ async fn exited_sessions_release_capacity_and_preserve_history_without_restart()
     let (fixture, mut requests, provider) = controlled_provider().await;
     let (mut gateway, url) = fixture.gateway().await;
     let mut catalog = SdkClient::connect(&url).await;
-    let mut saved = None;
 
-    // The production resident limit is 64. Every successful admission after
-    // that many exits must reuse capacity in this SAME gateway process.
-    for index in 0..65 {
+    // The production resident limit is 64. Create and save history on session 0,
+    // then admit and kill 64 more resident children in batches of 8 so every
+    // admission beyond the 64-child limit must reuse capacity in this SAME
+    // gateway process without relying on List.
+    let saved = {
         let mut client = SdkClient::connect(&url).await;
         let created = client
             .request(2, "session/new", json!({"cwd":fixture.root}))
             .await;
-        assert!(created.get("error").is_none(), "session {index}: {created}");
+        assert!(created.get("error").is_none(), "session 0: {created}");
         let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
-        if index == 0 {
-            client.start_prompt(3, &id, "Save this history").await;
-            let (_, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
-            release.send(ANSWER).unwrap();
-            client.wait_idle().await;
-            saved = Some(id.clone());
-        }
+        client.start_prompt(3, &id, "Save this history").await;
+        let (_, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        release.send(ANSWER).unwrap();
+        client.wait_idle().await;
         client.detach().await;
 
         let children = gateway_child_pids(&mut gateway).await;
         assert_eq!(
             children.len(),
             1,
-            "expected only the current resident child"
+            "expected only the initial resident child"
         );
         let status = Command::new("/bin/kill")
             .args(["-KILL", &children[0].to_string()])
@@ -782,19 +787,63 @@ async fn exited_sessions_release_capacity_and_preserve_history_without_restart()
             .await
             .unwrap();
         assert!(status.success());
-
-        // Wait for actual OS reaping, not a fixed sleep. Do not list here:
-        // each next Create must reclaim capacity without relying on List.
         timeout(WAIT, async {
             while !gateway_child_pids(&mut gateway).await.is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("resident child was not reaped");
+        .expect("initial resident child was not reaped");
+        id
+    };
+
+    const BATCH_SIZE: usize = 8;
+    for batch in 0..8 {
+        let mut created_set = tokio::task::JoinSet::new();
+        for offset in 0..BATCH_SIZE {
+            let index = 1 + batch * BATCH_SIZE + offset;
+            let url = url.clone();
+            let root = fixture.root.clone();
+            created_set.spawn(async move {
+                let mut client = SdkClient::connect(&url).await;
+                let created = client.request(2, "session/new", json!({"cwd": root})).await;
+                assert!(created.get("error").is_none(), "session {index}: {created}");
+                assert!(
+                    created["result"]["sessionId"].as_str().is_some(),
+                    "session {index}: missing sessionId in {created}"
+                );
+                client.detach().await;
+            });
+        }
+        while let Some(joined) = created_set.join_next().await {
+            joined.unwrap();
+        }
+
+        let children = gateway_child_pids(&mut gateway).await;
+        assert_eq!(
+            children.len(),
+            BATCH_SIZE,
+            "expected {BATCH_SIZE} resident children in batch {batch}"
+        );
+        let mut kill = Command::new("/bin/kill");
+        kill.arg("-KILL");
+        for pid in &children {
+            kill.arg(pid.to_string());
+        }
+        let status = kill.status().await.unwrap();
+        assert!(status.success());
+
+        // Wait for actual OS reaping, not a fixed sleep. Do not list here:
+        // each next batch must reclaim capacity without relying on List.
+        timeout(WAIT, async {
+            while !gateway_child_pids(&mut gateway).await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("resident children were not reaped");
     }
 
-    let saved = saved.unwrap();
     let listed = catalog.request(3, "session/list", json!({})).await;
     let row = listed["result"]["sessions"]
         .as_array()
@@ -1383,6 +1432,7 @@ async fn controlled_provider() -> (
     fixture.provider_url = format!("http://{}/stream", listener.local_addr().unwrap());
     let (requests, received) = tokio::sync::mpsc::channel(8);
     let router = axum::Router::new()
+        .route("/models", axum::routing::get(title_test_models))
         .fallback(axum::routing::post(inference))
         // Cumulative-output tests send genuine growing conversation history.
         // This provider fixture must not impose Axum's unrelated 2 MiB body cap.
@@ -1392,6 +1442,184 @@ async fn controlled_provider() -> (
         axum::serve(listener, router).await.unwrap();
     });
     (fixture, received, task)
+}
+
+async fn title_test_models() -> axum::Json<Value> {
+    axum::Json(
+        json!({"data":[{"id":"test/model","context_length":128000},{"id":"test/switched","context_length":128000},{"id":"openai/gpt-5.4-nano"}]}),
+    )
+}
+
+#[tokio::test]
+async fn generated_title_skips_denied_prompt_in_persistent_session() {
+    for event in ["turn.start", "model.request.before"] {
+        assert_title_after_denial(event).await;
+    }
+}
+
+async fn assert_title_after_denial(event: &str) {
+    let (fixture, mut requests, provider) = controlled_provider().await;
+    // This endpoint has no model catalog. Titles must still use the admitted prompt.
+    fixture.configure_titles(true);
+    let agents = fixture.root.join(".agents");
+    fs::create_dir_all(&agents).unwrap();
+    let script = r#"import json, sys
+req = json.loads(sys.stdin.readline())
+items = req['params']['event']['items']
+current = json.dumps(items[-1])
+if 'remove this prompt' in current:
+    previous = next(item for item in items if 'denied sentinel' in json.dumps(item))
+    if 'fresh ID' in current:
+        previous['id'] = 'rebuilt'
+        previous['parts'][0]['id'] = 'rebuilt/0'
+    effects = [{'type':'modify','target':'request','operation':'replace','value':[previous]}]
+elif 'accepted question' in current:
+    effects = []
+else:
+    effects = [{'type':'deny','reason':'blocked'}]
+print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'draft','effects':effects}}))"#;
+    let hooks = json!({"protocolVersion":"draft","hooks":[{
+        "id":"dev.kit.policy",
+        "transport":{"type":"stdio","command":"python3","args":["-c",script],"lifecycle":"per_event"},
+        "subscriptions":[{"events":[event],"mode":"intercept","timeoutMs":5000,"failurePolicy":"fail-closed","content":{"default":"body"}}]
+    }]});
+    fs::write(agents.join("hooks.json"), hooks.to_string()).unwrap();
+    let (mut gateway, url) = fixture.gateway().await;
+    let mut client = SdkClient::connect(&url).await;
+    let created = client
+        .request(
+            2,
+            "session/new",
+            json!({"cwd":fixture.root,"mcpServers":[]}),
+        )
+        .await;
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    client.start_prompt(3, id, "denied sentinel").await;
+    client.wait_idle().await;
+    if event == "model.request.before" {
+        for (request, text) in [
+            (4, "remove this prompt"),
+            (5, "remove this prompt with fresh ID"),
+        ] {
+            client.start_prompt(request, id, text).await;
+            let (body, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(body["model"], "test/model");
+            assert!(body["messages"].to_string().contains("denied sentinel"));
+            release.send("History only").unwrap();
+            client.wait_idle().await;
+        }
+    }
+    client.start_prompt(6, id, "accepted question").await;
+    let mut saw_title = false;
+    for _ in 0..2 {
+        let (body, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(body["model"], "test/model");
+        let messages = body["messages"].to_string();
+        assert!(messages.contains("accepted question"), "{messages}");
+        if body["max_completion_tokens"] == 64 {
+            assert!(!saw_title);
+            saw_title = true;
+            assert!(!messages.contains("denied sentinel"), "{event}: {messages}");
+        }
+        release.send("Answer").unwrap();
+    }
+    assert!(saw_title);
+    client.wait_idle().await;
+    client.detach().await;
+    stop_gateway(&mut gateway).await;
+    provider.abort();
+}
+
+#[tokio::test]
+async fn generated_title_arrives_over_acp_during_the_next_turn_and_survives_listing() {
+    let (mut fixture, mut requests, provider) = controlled_provider().await;
+    fixture.configure_titles(true);
+    fixture.provider_url = fixture.provider_url.replace("/stream", "/chat/completions");
+    let (mut gateway, url) = fixture.gateway().await;
+    let mut client = SdkClient::connect(&url).await;
+    let created = client
+        .request(
+            2,
+            "session/new",
+            json!({"cwd":fixture.root,"mcpServers":[]}),
+        )
+        .await;
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let config = agentkit_acp::v2::wire::SetSessionConfigOptionRequest::new(
+        id.to_owned(),
+        "model",
+        "openrouter:test/switched",
+    );
+    let switched = client
+        .request(
+            6,
+            "session/set_config_option",
+            serde_json::to_value(config).unwrap(),
+        )
+        .await;
+    assert!(switched.get("error").is_none(), "{switched}");
+    client
+        .start_prompt(3, id, "Why does search fail for Unicode?")
+        .await;
+    let first = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let second = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let (main, title) = if first.0["model"] == "test/switched" {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(main.0["model"], "test/switched");
+    assert_eq!(title.0["model"], "openai/gpt-5.4-nano");
+    assert_eq!(title.0["max_completion_tokens"], 64);
+    assert!(title.0["tools"].is_null() || title.0["tools"] == json!([]));
+    main.1.send("Foreground answer").unwrap();
+    client.wait_idle().await;
+    // The first turn ended; ACP should publish the title without waiting for this turn either.
+    client.start_prompt(7, id, "In-flight question").await;
+    let (pending, finish) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(pending["model"], "test/switched");
+    title.1.send("Unicode search failure").unwrap();
+    timeout(WAIT, async {
+        while let Some(TransportFrame::Single(message)) = client.channel.rx.next().await {
+            let message = serde_json::to_value(message).unwrap();
+            let update = &message["params"]["update"];
+            if message["method"] == "session/update" {
+                client.updates.push(update.clone());
+            }
+            if update["sessionUpdate"] == "session_info_update"
+                && update["title"] == "Unicode search failure"
+            {
+                assert_eq!(message["params"]["sessionId"], id);
+                return;
+            }
+        }
+        panic!("transport closed before title update");
+    })
+    .await
+    .expect("missing generated title");
+    finish.send("In-flight answer").unwrap();
+    client.wait_idle().await;
+    let list = client.request(4, "session/list", json!({})).await;
+    assert_eq!(
+        list["result"]["sessions"][0]["title"], "Unicode search failure",
+        "{list}"
+    );
+    client.start_prompt(5, id, "Next question").await;
+    let (body, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(body["model"], "test/switched");
+    assert!(
+        !body["messages"]
+            .to_string()
+            .contains("Unicode search failure")
+    );
+    release.send("Final answer").unwrap();
+    client.wait_idle().await;
+    client.detach().await;
+    let mut resumed = fixture.bridge_options(&url, Some(id), true);
+    assert_no_replay_snapshot(&mut resumed, id, "idle", "Unicode search failure").await;
+    resumed.detach().await;
+    stop_gateway(&mut gateway).await;
+    provider.abort();
 }
 
 impl SdkClient {
@@ -1457,8 +1685,9 @@ async fn bridge_healthy_connection_exceeds_former_lifetime_output_limit() {
     // previous turn's idle event is the pacing boundary, not elapsed time or an
     // assumption about socket buffering. The same bridge/HTTP connection and
     // resident session remain alive for the entire sequence.
-    static ANSWER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "x".repeat(64 * 1024));
-    const TURNS: usize = 129;
+    static ANSWER: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| "x".repeat(512 * 1024));
+    const TURNS: usize = 17;
     assert!(TURNS * ANSWER.len() > 8 * 1024 * 1024);
 
     let (fixture, mut requests, provider) = controlled_provider().await;
@@ -2231,27 +2460,33 @@ async fn initialize_limit_test_connection(fixture: &Fixture, endpoint: &str) -> 
 async fn bundled_catalog_releases_connection_slots_on_every_exit() {
     let fixture = Fixture::new();
     let (mut gateway, url) = fixture.gateway().await;
-    // Exceed the simultaneous-connection limit using sequential real bounded
-    // clients. Successful CLI exit must await DELETE, not leak logical slots.
-    for _ in 0..65 {
-        let output = timeout(
-            WAIT,
-            fixture
-                .command()
-                .args(["gateway", "list", "--url", &url, "--credential-file"])
-                .arg(&fixture.credential)
-                .output(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let catalog: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(catalog["sessions"], json!([]));
+    // Exceed the 64-slot simultaneous-connection limit using 65 real bounded
+    // clients in bounded waves of 8. Successful CLI exit must await DELETE,
+    // not leak logical slots.
+    const TOTAL_CLIENTS: usize = 65;
+    const MAX_IN_FLIGHT: usize = 8;
+    let mut in_flight = tokio::task::JoinSet::new();
+    let mut launched = 0;
+    while launched < TOTAL_CLIENTS || !in_flight.is_empty() {
+        while launched < TOTAL_CLIENTS && in_flight.len() < MAX_IN_FLIGHT {
+            let mut cmd = fixture.command();
+            cmd.args(["gateway", "list", "--url", &url, "--credential-file"])
+                .arg(&fixture.credential);
+            in_flight.spawn(async move {
+                let output = timeout(WAIT, cmd.output()).await.unwrap().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let catalog: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(catalog["sessions"], json!([]));
+            });
+            launched += 1;
+        }
+        if let Some(joined) = in_flight.join_next().await {
+            joined.unwrap();
+        }
     }
     stop_gateway(&mut gateway).await;
 }
@@ -2956,7 +3191,8 @@ async fn bridge_recovery_replaced_controller_never_steals_session_back() {
 
 #[tokio::test]
 async fn bridge_recovery_explicit_no_replay_oversized_history_snapshots_idle_and_running() {
-    static ANSWER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "h".repeat(64 * 1024));
+    static ANSWER: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| "h".repeat(512 * 1024));
     let (fixture, mut requests, provider) = controlled_provider().await;
     let (mut gateway, url) = fixture.gateway().await;
     let mut seed = SdkClient::connect(&url).await;
@@ -2970,7 +3206,7 @@ async fn bridge_recovery_explicit_no_replay_oversized_history_snapshots_idle_and
     let id = created["result"]["sessionId"].as_str().unwrap();
     // Pace every turn on actual idle, not socket buffering or a sleep. Each
     // individual turn fits egress while cumulative journal history exceeds 8MiB.
-    for turn in 0..129 {
+    for turn in 0..17 {
         seed.start_prompt(3 + turn, id, "Grow history").await;
         let (_, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
         release.send(ANSWER.as_str()).unwrap();
@@ -2991,7 +3227,7 @@ async fn bridge_recovery_explicit_no_replay_oversized_history_snapshots_idle_and
     );
     full.detach().await;
     let mut idle = fixture.bridge_options(&url, Some(id), true);
-    assert_no_replay_snapshot(&mut idle, id, "idle").await;
+    assert_no_replay_snapshot(&mut idle, id, "idle", "Grow history").await;
     idle.request(
         3,
         "session/prompt",
@@ -3000,7 +3236,7 @@ async fn bridge_recovery_explicit_no_replay_oversized_history_snapshots_idle_and
     .await;
     let (_, abandoned) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
     let mut active = fixture.bridge_options(&url, Some(id), true);
-    assert_no_replay_snapshot(&mut active, id, "running").await;
+    assert_no_replay_snapshot(&mut active, id, "running", "Grow history").await;
     active
         .send_wire(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}))
         .await;
@@ -3012,7 +3248,7 @@ async fn bridge_recovery_explicit_no_replay_oversized_history_snapshots_idle_and
     provider.abort();
 }
 
-async fn assert_no_replay_snapshot(bridge: &mut Bridge, id: &str, state: &str) {
+async fn assert_no_replay_snapshot(bridge: &mut Bridge, id: &str, state: &str, title: &str) {
     bridge.request(1, "initialize", json!({"protocolVersion":2,"info":{"name":"snapshot-test","version":"0"},"capabilities":{}})).await;
     bridge.send_wire(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/ignored","mcpServers":[]}})).await;
     let frames = timeout(WAIT, async {
@@ -3047,14 +3283,20 @@ async fn assert_no_replay_snapshot(bridge: &mut Bridge, id: &str, state: &str) {
         .collect();
     assert_eq!(
         candidate.len(),
-        2,
-        "no-replay must contain only authoritative config and state"
+        3,
+        "no-replay must contain only authoritative session info, config and state"
     );
     assert!(
         candidate
             .iter()
             .all(|frame| frame["params"]["sessionId"] == id)
     );
+    let (info, candidate) = candidate.split_first().unwrap();
+    assert_eq!(
+        info["params"]["update"]["sessionUpdate"],
+        "session_info_update"
+    );
+    assert_eq!(info["params"]["update"]["title"], title);
     assert_eq!(
         candidate[0]["params"]["update"]["sessionUpdate"],
         "config_option_update"

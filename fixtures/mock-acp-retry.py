@@ -20,13 +20,12 @@ def update(value):
 
 
 def notice(status):
-    update({"sessionUpdate": "notice", "severity": "info",
+    if not notices_enabled:
+        return
+    update({"sessionUpdate": "notice",
+            "severity": "warning" if status == "stopped" else "info",
             "title": "Provider retry " + status,
-            "_meta": {"kit/providerRetry": {
-                "status": status, "route": "open_ai_responses", "attempts": 2,
-                "category": "transport" if status == "scheduled" else None,
-                "next_delay_ms": 25 if status == "scheduled" else 0,
-                "completed_backoff_ms": 0 if status == "scheduled" else 25}}})
+            "description": "Retrying in 25 ms." if status == "scheduled" else "2 attempts completed."})
 
 
 for line in sys.stdin:

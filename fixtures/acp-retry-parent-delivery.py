@@ -5,6 +5,7 @@ This verifies delivery, not provider retry accounting or retry rate limiting.
 The child cannot finish until its scheduled notice reaches the parent's client.
 """
 import collections
+import concurrent.futures
 import http.server
 import json
 import os
@@ -25,7 +26,8 @@ def run(version, background, notice_support=True):
         (root / ".kit").mkdir()
         release = root / "release"
         config = ('provider = "openrouter"\nmodel = "test/model"\n'
-                  'credential_store = "memory"\n[acp.retry]\ncommand = "python3"\n'
+                  'credential_store = "memory"\n[titles]\nenabled = false\n'
+                  '[acp.retry]\ncommand = "python3"\n'
                   f'args = {json.dumps([CHILD, str(version), str(release)])}\n')
         (root / ".kit/config.toml").write_text(config)
         requests = []
@@ -65,6 +67,7 @@ def run(version, background, notice_support=True):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         environment = {"HOME": directory, "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                       "TOKIO_WORKER_THREADS": "2",
                        "OPENROUTER_API_KEY": "local-only",
                        "OPENROUTER_BASE_URL": f"http://127.0.0.1:{server.server_port}"}
         # A file, rather than an unread stderr pipe, cannot block the child.
@@ -112,7 +115,6 @@ def run(version, background, notice_support=True):
                 session = response(2)["sessionId"]
                 send(3, "session/prompt", {"sessionId": session,
                      "prompt": [{"type": "text", "text": "Run the transport test"}]})
-                notices = []
                 child_ids = set()
                 if not notice_support:
                     release.write_text("not negotiated")
@@ -121,12 +123,10 @@ def run(version, background, notice_support=True):
                     message = receive()
                     params = message.get("params", {})
                     update = params.get("update", {})
-                    progress = update.get("_meta", {}).get("kit/providerRetry")
-                    if progress:
+                    if update.get("sessionUpdate") == "notice" and update["title"].startswith("Provider retry "):
                         assert params["sessionId"] != session, "child notice lost its owner"
                         child_ids.add(params["sessionId"])
-                        notices.append(progress)
-                        if progress["status"] == "scheduled":
+                        if update["title"] == "Provider retry scheduled":
                             assert not release.exists(), "duplicate scheduled notice"
                             release.write_text("observed")
                     if params.get("sessionId") == session and "PARENT_DONE" in json.dumps(update):
@@ -137,18 +137,22 @@ def run(version, background, notice_support=True):
                 response(4)
                 all_updates = [m.get("params", {}).get("update", {}) for m in messages]
                 all_notices = [u for u in all_updates if u.get("sessionUpdate") == "notice"]
-                retries = [u["_meta"]["kit/providerRetry"] for u in all_notices
-                           if "kit/providerRetry" in u.get("_meta", {})]
                 if not notice_support:
                     assert not all_notices, all_notices
                     assert errors.empty(), list(errors.queue)
                     return
-                assert [n["status"] for n in retries] == ["scheduled", "succeeded"], retries
+                retries = [u for u in all_notices if u["title"].startswith("Provider retry ")]
+                assert retries == [
+                    {"sessionUpdate": "notice", "severity": "info", "title": "Provider retry scheduled",
+                     "description": "Retrying in 25 ms."},
+                    {"sessionUpdate": "notice", "severity": "info", "title": "Provider retry succeeded",
+                     "description": "2 attempts completed."},
+                ], retries
                 assert len(child_ids) == 1
                 assert any(n["title"] == "Ordinary notice" for n in all_notices)
-                assert all(set(n) == {"status", "route", "attempts", "category", "next_delay_ms",
-                                      "completed_backoff_ms"} for n in retries)
-                assert retries[0]["attempts"] == 2 and retries[1]["completed_backoff_ms"] == 25
+                for update in all_updates:
+                    if update.get("sessionUpdate") == "agent_message_chunk":
+                        assert "Provider retry" not in json.dumps(update["content"]), update
                 terminals = collections.Counter(u.get("toolCallId") for u in all_updates
                             if u.get("status") in ("completed", "failed"))
                 assert terminals and all(n == 1 for n in terminals.values()), terminals
@@ -169,9 +173,18 @@ def run(version, background, notice_support=True):
                 server.shutdown()
 
 
-for protocol in (1, 2):
-    for detached in (False, True):
-        run(protocol, detached)
-
-for detached in (False, True):
-    run(1, detached, notice_support=False)
+cases = [
+    (protocol, detached, True)
+    for protocol in (1, 2)
+    for detached in (False, True)
+] + [
+    (1, detached, False)
+    for detached in (False, True)
+]
+with concurrent.futures.ThreadPoolExecutor(max_workers=len(cases)) as pool:
+    futures = [
+        pool.submit(run, protocol, detached, notice_support)
+        for protocol, detached, notice_support in cases
+    ]
+    for future in futures:
+        future.result()

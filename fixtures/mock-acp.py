@@ -31,6 +31,7 @@ new_release = option("--new-release")
 fork_release = option("--fork-release")
 prompt_release = option("--prompt-release")
 prompt_release_text = option("--prompt-release-text")
+prompt_delay = float(option("--prompt-delay") or "0.40")
 close_release = option("--close-release")
 close_release_session = option("--close-release-session")
 fail_close_session = option("--fail-close-session")
@@ -171,8 +172,8 @@ def prompt(request):
     )
     while should_gate and not os.path.exists(prompt_release):
         time.sleep(0.01)
-    if prompt_release is None:
-        time.sleep(0.40)
+    if prompt_release is None and prompt_delay > 0:
+        time.sleep(prompt_delay)
     if "--echo-prompt-content" in sys.argv:
         text = json.dumps(params["prompt"])
     if "MOCK_CWD" in text:

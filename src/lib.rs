@@ -14,53 +14,7 @@
     )
 )]
 
-mod acp_child;
-pub mod ahp;
-mod artifacts;
-pub mod compaction;
-mod compose_output;
-pub mod config_editor;
-#[doc(hidden)]
-pub mod config_files;
-mod credentials;
-mod diagnostic_transport;
-pub mod docs;
-pub mod events;
-mod fatal;
-mod file_search;
-#[path = "resilient_fs/mod.rs"]
-mod filesystem;
-pub mod gateway;
-mod managed_files;
-mod oauth;
-pub mod plugins;
-pub(crate) mod process_tree;
-pub mod protocols;
-pub mod provider;
-pub mod request_budget;
-pub mod runtime;
-mod workload_auth;
-/// Shared internal filesystem and process-lifetime recovery controls.
-pub mod resilient_fs {
-    pub use crate::filesystem::*;
-    pub use crate::storage_runtime::{
-        finish_best_effort_recovery, finish_recovery, request_shutdown, shutdown_token,
-        start_recovery_worker,
-    };
-}
-pub mod session;
-mod storage_runtime;
-pub mod telemetry;
-pub mod tools;
-pub mod transcript;
-#[cfg(feature = "tui")]
-pub mod tui;
+pub use kit_core::*;
 
 #[cfg(feature = "tui")]
-mod voice;
-
-pub use acp_child::{
-    AcpHarnessProfile, AcpHarnesses, AcpPermissionPolicy, BUILTIN_HARNESS, SubagentHarnessPolicy,
-};
-pub use provider::{ProviderKind, ReasoningEffort};
-pub use runtime::Runtime;
+pub use kit_tui as tui;

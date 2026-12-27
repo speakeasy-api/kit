@@ -13,6 +13,19 @@ SH
 cat > "$temporary/tools/curl" <<'SH'
 #!/bin/sh
 set -eu
+if [ "${3##*/}" = release.json ]; then
+  if [ "$#" = 8 ]; then
+    [ "$7" = "Authorization: Bearer fixture" ]
+    echo authenticated >> "$FIXTURE_RELEASE/requests"
+    printf '%s' "$AUTH_STATUS"
+    [ "$AUTH_STATUS" = 200 ] || exit "${AUTH_EXIT:-0}"
+  else
+    [ "$#" = 4 ]
+    echo anonymous >> "$FIXTURE_RELEASE/requests"
+  fi
+  echo '{"tag_name":"vtest"}' > "$3"
+  exit 0
+fi
 # install.sh's archive/checksum requests always use this exact argument shape.
 [ "$1" = -fsSL ] && [ "$2" = -o ] && [ "$#" = 4 ]
 cp "$FIXTURE_RELEASE/${4##*/}" "$3"
@@ -46,4 +59,31 @@ sh "$root/install.sh" > "$temporary/output" 2>&1
 [[ $("$KIT_INSTALL_DIR/kit") = updated ]]
 kill -0 "$pid" # the old executable remains alive after replacement (including Linux)
 [[ $(find "$KIT_INSTALL_DIR" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ') = 1 ]]
-echo 'Installer checksum and running-executable replacement tests passed'
+unset KIT_INSTALL_TOKEN
+export KIT_VERSION=latest GITHUB_TOKEN=fixture
+requests="$FIXTURE_RELEASE/requests"
+for code in 0 22; do
+  AUTH_STATUS=401 AUTH_EXIT="$code" sh "$root/install.sh" > "$temporary/output" 2>&1
+  [[ $(cat "$requests") = $'authenticated\nanonymous' ]]
+  : > "$requests"
+done
+AUTH_STATUS=200 sh "$root/install.sh" > "$temporary/output" 2>&1
+[[ $(cat "$requests") = authenticated ]]
+: > "$requests"
+for status in 403 429; do
+  if KIT_INSTALL_TOKEN=automatic AUTH_STATUS="$status" sh "$root/install.sh" > "$temporary/output" 2>&1; then
+    echo "installer ignored HTTP $status for an explicit token" >&2
+    exit 1
+  fi
+  [[ $(cat "$requests") = authenticated ]]
+  : > "$requests"
+  for code in 0 22; do
+    GITHUB_TOKEN= KIT_INSTALL_TOKEN=fixture AUTH_STATUS="$status" AUTH_EXIT="$code" \
+      sh "$root/install.sh" > "$temporary/output" 2>&1
+    [[ $(cat "$requests") = $'authenticated\nanonymous' ]]
+    : > "$requests"
+  done
+done
+GITHUB_TOKEN= sh "$root/install.sh" > "$temporary/output" 2>&1
+[[ $(cat "$requests") = anonymous ]]
+echo 'Installer tests passed'

@@ -75,12 +75,27 @@ async fn sdk_cancels_detached_background_call_after_controller_replacement() {
     assert!(malformed.get("error").is_some(), "{malformed}");
     client.start_prompt(5, id, "Start a background task.").await;
     client.wait_idle().await;
-    let status = client
-        .request(20, "kit/session/status", json!({"sessionId":id}))
-        .await;
-    assert_eq!(status["result"]["settled"], false, "{status}");
-    assert_eq!(status["result"]["backgroundActive"], true, "{status}");
-    assert_eq!(status["result"]["foregroundActive"], false, "{status}");
+    // The idle notification can precede foreground teardown. A status read
+    // overlapping that transition can also explicitly ask us to retry.
+    timeout(WAIT, async {
+        loop {
+            let status = client
+                .request(20, "kit/session/status", json!({"sessionId":id}))
+                .await;
+            if status["error"]["data"] != "loop error: session changed during status read; retry" {
+                assert_eq!(status["result"]["settled"], false, "{status}");
+                assert_eq!(status["result"]["backgroundActive"], true, "{status}");
+                match status["result"]["foregroundActive"].as_bool() {
+                    Some(false) => break,
+                    Some(true) => {}
+                    None => panic!("missing foreground activity: {status}"),
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("foreground work did not finish while the background call was running");
     let pid = timeout(WAIT, async {
         loop {
             if let Ok(pid) = fs::read_to_string(fixture.root.join("background.pid"))

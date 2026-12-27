@@ -116,7 +116,7 @@ docker run --rm -i -v "$PWD:/workspace" -v ~/.kit:/home/kit/.kit \
   ghcr.io/speakeasy-api/kit:latest acp --credential-store file
 ```
 
-Images are headless: they serve ACP, A2A, and `prompt` but omit the `tui` command and native voice. Use a release binary or `mise run install` for the terminal client.
+Images are headless: they serve ACP, A2A, and `prompt` but omit the `tui` command. Use a release binary or `mise run install` for the terminal client.
 
 Kit publishes images for `linux/amd64` and `linux/arm64`. Each image has three variants: `slim`, `bookworm`, and `alpine`. The default `slim` variant uses Debian slim. The `alpine` variant uses a native musl build.
 
@@ -133,23 +133,23 @@ USER kit
 
 ### From source
 
-[mise](https://mise.jdx.dev) owns the toolchain: `mise.toml` pins Rust and every other build tool, and `mise run` exposes the build, test, and packaging tasks. Docker, Linux system development packages, and, on macOS, Xcode are not installed by `mise install`.
+[mise](https://mise.jdx.dev) owns the toolchain: `mise.toml` pins Rust and every other build tool, and `mise run` exposes the build, test, and packaging tasks. Docker and Linux system development packages are not installed by `mise install`.
 
 ```sh
 git clone https://github.com/speakeasy-api/kit && cd kit
-mise install                   # Rust 1.99 with rustfmt and clippy; Python and XcodeGen on macOS
-mise run setup:linux           # Debian/Ubuntu only: C/C++, CMake, pkg-config, ALSA/PulseAudio headers (sudo)
+mise install                   # the pinned Rust toolchain with rustfmt and clippy; Python on macOS
+mise run setup:linux           # Debian/Ubuntu only: C/C++, CMake, pkg-config (sudo)
 mise run install               # cargo install into ~/.cargo/bin
 mise run dev -- tui --root .   # cargo run; arguments pass through
-mise run test -- --test cli    # cargo test; arguments select a suite or a test name
+mise run test -- --test cli    # workspace by default; explicit Cargo flags pass through (direct: cargo test --workspace or -p kit-core / -p kit-tui)
 mise run check                 # lint, Rust tests, and script tests, as CI runs them
 mise run build:release         # target/release/kit
 mise run sign                  # macOS only: sign before using the Keychain credential store
 ```
 
-`mise tasks` lists the rest: `macos:run` builds and opens the desktop app (see [macos/README.md](macos/README.md)), and `docker:build` builds a container flavor with `docker buildx`.
+`mise tasks` lists the rest, including `docker:build` to build a container flavor with `docker buildx`.
 
-macOS release artifacts are unsigned and unnotarized by default. Maintainers can enable signing and notarization with the `sign_macos` release workflow input; the CLI uses `com.speakeasy.kit` and the outer desktop app uses `com.speakeasy.kit.desktop`. See [Releasing](docs/releasing.md).
+macOS release binaries are signed and notarized by default when Apple credentials are configured (`com.speakeasy.kit`). Maintainers can disable signing and notarization with the `sign_macos` release workflow input. See [Releasing](docs/releasing.md).
 
 ## Quick start
 
@@ -173,6 +173,23 @@ API key; `ANTHROPIC_API_KEY` is also supported. See
 For direct Gemini API usage, run `kit auth login gemini`, then select
 `--provider gemini --model gemini-2.5-pro`. `GEMINI_API_KEY` is also supported.
 See [Gemini setup](docs/user/getting-started-and-configuration.md#direct-gemini-api).
+
+### Run Kit in GitHub Actions
+
+Use [Run Kit](https://github.com/speakeasy-api/kit-action) after checking out a trusted workspace:
+
+```yaml
+- uses: speakeasy-api/kit-action@v1.0.0
+  id: kit
+  env:
+    GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+  with:
+    provider: gemini
+    model: gemini-2.5-pro
+    prompt: Summarize this project's architecture in five bullets. Include file paths.
+```
+
+If you used `speakeasy-api/kit@main`, change `uses` to `speakeasy-api/kit-action@v1.0.0`. Inputs and outputs are unchanged. The action installs the latest Kit release by default. Set `version` to pin the CLI separately or `kit-path` to run a local build. See the [action guide](https://github.com/speakeasy-api/kit-action#readme) for complete workflows, GitHub OIDC, MCP servers and response outputs.
 
 ### Coming from Claude Code or Codex
 
@@ -255,7 +272,7 @@ While the agent works, press `Enter` to add a message to the *current* turn thro
 | `openrouter` | `kit auth login openrouter` or `OPENROUTER_API_KEY` | Kit loads a live model catalog. It uses context-window data for the gauge and compaction. |
 | `speakeasy` | `kit auth login speakeasy` | Kit uses the Speakeasy AI Control Plane. Kit maps its session ID to the Gram chat ID so that a resumed conversation stays in one thread. |
 
-`/model sonnet` switches the live session at the next safe turn boundary. Press `Tab` in the picker to also update `~/.kit/config.toml`. Use `/effort low|medium|high|default` to change the reasoning effort. See [Getting started and configuration](docs/user/getting-started-and-configuration.md#choose-a-provider-and-authenticate).
+`/model sonnet` switches the live session at the next safe turn boundary. Press `Tab` in the picker to also update `~/.kit/config.toml`. Use `/effort` to see the selected model’s reasoning levels or `/effort default` to use the provider default. See [Getting started and configuration](docs/user/getting-started-and-configuration.md#choose-a-provider-and-authenticate).
 
 ### Live MCP configuration
 
@@ -310,7 +327,7 @@ subdir = "agent-plugin"
 
 Kit stores each conversation as an append-only JSONL transcript in `~/.kit/sessions`. Kit synchronizes each item to disk before it adds the item to memory.
 
-You can list and persistently rename workspace sessions with `kit sessions`, `kit sessions rename <session-id> "Name"`, and `kit sessions rename <session-id> --clear`. In the TUI, `/sessions` opens the picker, `R` renames the selected session, and Enter resumes it. Custom names override generated titles in listings without changing session IDs or previews. You can also resume with the `--resume` option of `kit prompt`; ACP clients can use `session/load` or `session/resume`.
+You can list and persistently rename workspace sessions with `kit sessions`, `kit sessions rename <session-id> "Name"`, and `kit sessions rename <session-id> --clear`. In the TUI, `/sessions` opens the picker, `R` renames the selected session, and Enter resumes it. Custom names override [automatic session titles](docs/user/tui-and-sessions.md#automatic-session-titles) in listings without changing session IDs or previews. You can also resume with the `--resume` option of `kit prompt`; ACP clients can use `session/load` or `session/resume`.
 
 When the provider reports 80% context-window use, Kit converts older history into a structured note. Kit persists the replacement. Kit retains the bootstrap instructions and a tool-safe tail. Use `/compact` to compact the history on demand. See [TUI interaction and sessions](docs/user/tui-and-sessions.md#manage-sessions-and-compact-from-the-tui).
 
@@ -340,7 +357,19 @@ Click a code block to copy its contents. Use `^y` to copy the last response as M
 
 Any ACP-compatible client can use Kit. Use `kit acp` for stdio. Use `kit serve --remote-acp` for HTTP/SSE or WebSocket connections at `/acp`. V2-only clients can use `/acp/v2`. Kit also supports A2A v1 on the same listener. Kit can call other A2A agents with `a2a({ url, prompt })`. See [Getting started and configuration](docs/user/getting-started-and-configuration.md#acp-and-a2a-server-commands).
 
-<!-- PLACEHOLDER: screenshot docs/media/acp-editor.png — Kit running as an external agent inside an ACP-capable editor (e.g. Zed: add {"agent_servers": {"Kit": {"command": "kit", "args": ["acp", "--root", "."]}}} to settings.json). Show a prompt with a compose tool card rendered by the editor. -->
+#### Run Kit in Paseo
+
+Install Kit on the machine running the Paseo daemon. Run the following steps as the daemon user:
+
+1. If Kit isn’t configured yet, run `kit init`.
+2. If you’re not signed in, run `kit auth login openai` or use another provider from [Quick start](#quick-start).
+3. Install [Kit for Paseo](https://paseo.sh/plugins/speakeasy-api/kit-paseo) from the marketplace:
+
+```sh
+paseo plugin add speakeasy-api/kit-paseo
+```
+
+Select **Kit** in a new Paseo conversation. You can answer `ask_user` questions directly in chat. [Watch the demo and check setup](https://kitagent.dev/integrations/paseo/).
 
 ## Configuration
 

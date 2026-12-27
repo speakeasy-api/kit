@@ -87,9 +87,7 @@ On Unix, Kit selects the shell in this order:
 
 Automatic selection recognizes `sh`, `bash`, `zsh`, `dash`, `ash`, `ksh`, `mksh`, and `fish` by executable name. Other shells (including `csh` and `tcsh`, which reject these login flags) are skipped. Custom wrappers require an explicit `KIT_SHELL` override.
 
-The default `-lc` starts a non-interactive login shell. Set `KIT_SHELL_INTERACTIVE=1` to use `-lic` instead; other values leave interactive mode off. Interactive startup can load aliases and functions, but can also print startup messages, run side effects, or wait for terminal input. Standard input remains null and Kit does not allocate a terminal. Login startup files can also have side effects in the default mode. The selected shell must support these flags; Kit does not translate commands between shell languages.
-
-In the macOS app, use Settings to choose a shell override and opt into interactive startup. These preferences are passed to the helper as `KIT_SHELL` and `KIT_SHELL_INTERACTIVE`. Leave the app override blank to inherit `KIT_SHELL` from the app environment, then use automatic detection if it is unset. An interactive preference that has not been set also respects the inherited environment. For CLI use, set the environment variables before starting Kit.
+The default `-lc` starts a non-interactive login shell. Set `KIT_SHELL_INTERACTIVE=1` to use `-lic` instead; other values leave interactive mode off. Interactive startup can load aliases and functions, but can also print startup messages, run side effects, or wait for terminal input. Standard input remains null and Kit does not allocate a terminal. Login startup files can also have side effects in the default mode. The selected shell must support these flags; Kit does not translate commands between shell languages. Set `KIT_SHELL` and `KIT_SHELL_INTERACTIVE` in the environment before starting Kit.
 
 A normally completed command returns:
 

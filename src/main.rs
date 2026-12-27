@@ -31,6 +31,8 @@ use kit::tools::CredentialStorage;
 use serde::Deserialize;
 
 struct Cli {
+    #[cfg(feature = "tui")]
+    replayable: bool,
     request_budget_seconds: Option<kit::request_budget::RequestBudget>,
     telemetry: TelemetryArgs,
 
@@ -172,20 +174,69 @@ enum CredentialStoreKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ReasoningEffortArg {
-    Default,
-    Low,
-    Medium,
-    High,
+struct ReasoningEffortArg(Option<kit::ReasoningEffort>);
+
+fn reasoning_effort_arg() -> clap::Arg {
+    clap::Arg::new("reasoning_effort")
+        .long("reasoning-effort")
+        .value_name("REASONING_EFFORT")
+        .value_parser(|id: &str| kit::ReasoningEffort::from_id(id).map(ReasoningEffortArg))
+        .action(clap::ArgAction::Set)
+        .help(
+            "Model-supported effort, `auto` for mode hints, or `default` for the provider default",
+        )
 }
 
-impl ReasoningEffortArg {
-    const fn resolved(self) -> Option<kit::ReasoningEffort> {
-        match self {
-            Self::Default => None,
-            Self::Low => Some(kit::ReasoningEffort::Low),
-            Self::Medium => Some(kit::ReasoningEffort::Medium),
-            Self::High => Some(kit::ReasoningEffort::High),
+#[derive(Clone, Copy, Debug, Default)]
+struct ExecutionModeArgs {
+    ultra: Option<bool>,
+    persistent: Option<bool>,
+}
+
+impl ExecutionModeArgs {
+    fn augment_command(command: clap::Command) -> clap::Command {
+        let flag = |name: &'static str, help: &'static str| {
+            clap::Arg::new(name)
+                .long(name)
+                .value_name("BOOL")
+                .value_parser(clap::value_parser!(bool))
+                .action(clap::ArgAction::Set)
+                .num_args(0..=1)
+                .require_equals(true)
+                .default_missing_value("true")
+                .help(help)
+        };
+        command
+            .arg(flag(
+                "ultra",
+                "Enable Ultra mode (override config with --ultra=false)",
+            ))
+            .arg(flag(
+                "persistent",
+                "Enable Persistent mode (override config with --persistent=false)",
+            ))
+    }
+
+    fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        Ok(Self {
+            ultra: optional_arg(matches, "ultra")?,
+            persistent: optional_arg(matches, "persistent")?,
+        })
+    }
+
+    fn overrides(self) -> kit::ExecutionModeOverrides {
+        kit::ExecutionModeOverrides {
+            ultra: self.ultra,
+            persistent: self.persistent,
+        }
+    }
+}
+
+impl Config {
+    fn mode_defaults(&self) -> kit::ExecutionModes {
+        kit::ExecutionModes {
+            ultra: self.ultra,
+            persistent: self.persistent,
         }
     }
 }
@@ -236,7 +287,7 @@ impl Cli {
                 .long("request-budget-seconds")
                 .global(true)
                 .value_parser(clap::value_parser!(kit::request_budget::RequestBudget))
-                .help("Total provider logical-request budget in seconds (1-3600; default 60)"),
+                .help("Total inference budget in seconds (1-3600 or unbounded; default unbounded)"),
         );
         let command = TelemetryArgs::augment_command(command);
         let command = OpenRouterArgs::augment_command(command);
@@ -260,7 +311,19 @@ impl Cli {
     }
 
     fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        // Fail closed on any new CLI overrides. The restore command represents
+        // only root and session; --force is a one-time stale-lock override.
+        #[cfg(feature = "tui")]
+        let replayable = matches.subcommand_matches("tui").is_some_and(|tui| {
+            // Global options are propagated to the subcommand by Clap.
+            tui.ids().all(|id| {
+                matches!(id.as_str(), "root" | "resume" | "fork" | "force")
+                    || tui.value_source(id.as_str()) != Some(clap::parser::ValueSource::CommandLine)
+            })
+        });
         Ok(Self {
+            #[cfg(feature = "tui")]
+            replayable,
             request_budget_seconds: optional_arg(matches, "request_budget_seconds")?,
             telemetry: TelemetryArgs::from_matches(matches)?,
             openrouter: OpenRouterArgs::from_matches(matches)?,
@@ -655,7 +718,13 @@ impl AuthAction {
 
 impl SessionsAction {
     fn augment_command(command: clap::Command) -> clap::Command {
-        command.subcommand({
+        let session_id = clap::Arg::new("session_id")
+            .value_name("SESSION_ID")
+            .value_parser(clap::value_parser!(String))
+            .action(clap::ArgAction::Set)
+            .required(true)
+            .help("Durable session ID");
+        let command = command.subcommand({
             let command =
                 clap::Command::new("rename").about("Set or clear a session's custom display name");
             let command = command.group(clap::ArgGroup::new("Rename").multiple(true).args([
@@ -663,14 +732,7 @@ impl SessionsAction {
                 "name",
                 "clear",
             ]));
-            let command = command.arg(
-                clap::Arg::new("session_id")
-                    .value_name("SESSION_ID")
-                    .value_parser(clap::value_parser!(String))
-                    .action(clap::ArgAction::Set)
-                    .required(true)
-                    .help("Durable session ID"),
-            );
+            let command = command.arg(session_id.clone());
             let command = command.arg(
                 clap::Arg::new("name")
                     .value_name("NAME")
@@ -688,11 +750,19 @@ impl SessionsAction {
                     .action(clap::ArgAction::SetTrue)
                     .help("Clear the custom name and restore the generated title"),
             )
-        })
+        });
+        command.subcommand(
+            clap::Command::new("prepare-cursor-downgrade")
+                .about("Preserve fork cursor IDs before opening a closed session in an older Kit version")
+                .arg(session_id),
+        )
     }
     fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
         let (name, matches) = required_subcommand(matches)?;
         match name {
+            "prepare-cursor-downgrade" => Ok(Self::PrepareCursorDowngrade {
+                session_id: required_arg(matches, "session_id")?,
+            }),
             "rename" => Ok(Self::Rename {
                 session_id: required_arg(matches, "session_id")?,
                 name: optional_arg(matches, "name")?,
@@ -717,7 +787,9 @@ Root settings:
   root                              Working directory and project context
   model                             Default model ID
   provider                          Model provider: openai-subscription, openrouter, speakeasy, anthropic, gemini
-  reasoning_effort                  Reasoning effort: low, medium, high; unset for provider default
+  reasoning_effort                  Model-supported reasoning effort; unset for automatic mode hints, `default` for provider default
+  ultra                             Enable Ultra mode (default: false)
+  persistent                        Enable Persistent mode (default: false)
   a2a                               A2A listener bind address (e.g. 127.0.0.1:7331)
   mcp_config                        MCP server configuration path
   credential_store                  Credential backend: memory, keychain, file
@@ -888,7 +960,7 @@ impl Command {
         });
         let command = command.subcommand({
             let command = clap::Command::new("sessions")
-                .about("List or rename durable sessions for a workspace");
+                .about("List and manage durable sessions for a workspace");
             let command = command.group(
                 clap::ArgGroup::new("Sessions")
                     .multiple(true)
@@ -933,14 +1005,7 @@ impl Command {
                     .action(clap::ArgAction::Set)
                     .help("Model provider (defaults to config or `openai-subscription`)"),
             );
-            let command = command.arg(
-                clap::Arg::new("reasoning_effort")
-                    .long("reasoning-effort")
-                    .value_name("REASONING_EFFORT")
-                    .value_parser(clap::value_parser!(ReasoningEffortArg))
-                    .action(clap::ArgAction::Set)
-                    .help("Reasoning effort (defaults to config or provider default)"),
-            );
+            let command = ExecutionModeArgs::augment_command(command.arg(reasoning_effort_arg()));
             let command = command.arg(
                 clap::Arg::new("a2a")
                     .long("a2a")
@@ -959,6 +1024,12 @@ impl Command {
                     .value_parser(clap::value_parser!(bool))
                     .action(clap::ArgAction::SetTrue)
                     .help("Expose ACP over HTTP/SSE and WebSocket at `/acp`"),
+            );
+            let command = command.arg(
+                clap::Arg::new("structured_completion")
+                    .long("structured-completion")
+                    .action(clap::ArgAction::SetTrue)
+                    .help("Wait for background tools and follow-up turns before completing client ACP prompts"),
             );
             let command = command
                 .arg(clap::Arg::new("http_health").long("http-health")
@@ -1082,13 +1153,7 @@ impl Command {
                     .value_parser(clap::value_parser!(kit::ProviderKind))
                     .action(clap::ArgAction::Set),
             );
-            let command = command.arg(
-                clap::Arg::new("reasoning_effort")
-                    .long("reasoning-effort")
-                    .value_name("REASONING_EFFORT")
-                    .value_parser(clap::value_parser!(ReasoningEffortArg))
-                    .action(clap::ArgAction::Set),
-            );
+            let command = ExecutionModeArgs::augment_command(command.arg(reasoning_effort_arg()));
             let command = McpArgs::augment_command(command);
             let command = command.arg(
                 clap::Arg::new("session_id")
@@ -1186,13 +1251,7 @@ impl Command {
                     .action(clap::ArgAction::Set)
                     .help("Model provider (defaults to config or `openai-subscription`)"),
             );
-            let command = command.arg(
-                clap::Arg::new("reasoning_effort")
-                    .long("reasoning-effort")
-                    .value_name("REASONING_EFFORT")
-                    .value_parser(clap::value_parser!(ReasoningEffortArg))
-                    .action(clap::ArgAction::Set),
-            );
+            let command = ExecutionModeArgs::augment_command(command.arg(reasoning_effort_arg()));
             let command = McpArgs::augment_command(command);
             let command = command.arg(
                 clap::Arg::new("resume")
@@ -1227,7 +1286,7 @@ impl Command {
             let command = command
                 .arg(clap::Arg::new("remote").long("remote").value_name("URL")
                     .requires_all(["remote_credential_file", "root"])
-                    .conflicts_with_all(["resume", "force", "model", "provider", "reasoning_effort", "a2a"])
+                    .conflicts_with_all(["resume", "fork", "force", "model", "provider", "reasoning_effort", "ultra", "persistent", "a2a"])
                     .help("Connect to a remote Kit gateway"))
                 .arg(clap::Arg::new("remote_credential_file").long("remote-credential-file")
                     .value_name("FILE").value_parser(clap::value_parser!(PathBuf)).requires("remote"))
@@ -1261,13 +1320,7 @@ impl Command {
                     .action(clap::ArgAction::Set)
                     .help("Model provider (defaults to config or `openai-subscription`)"),
             );
-            let command = command.arg(
-                clap::Arg::new("reasoning_effort")
-                    .long("reasoning-effort")
-                    .value_name("REASONING_EFFORT")
-                    .value_parser(clap::value_parser!(ReasoningEffortArg))
-                    .action(clap::ArgAction::Set),
-            );
+            let command = ExecutionModeArgs::augment_command(command.arg(reasoning_effort_arg()));
             let command = command.arg(
                 clap::Arg::new("a2a")
                     .long("a2a")
@@ -1287,6 +1340,16 @@ impl Command {
                     .action(clap::ArgAction::Set)
                     .num_args(0..=1)
                     .help("Resume a persisted session by ID, or open the session picker without an ID"),
+            );
+            let command = command.arg(
+                clap::Arg::new("fork")
+                    .long("fork")
+                    .value_name("SESSION_ID")
+                    .value_parser(clap::value_parser!(String))
+                    .action(clap::ArgAction::Set)
+                    .num_args(0..=1)
+                    .conflicts_with_all(["resume", "force"])
+                    .help("Fork a persisted session by ID, or open the session picker without an ID"),
             );
             command.arg(
                 clap::Arg::new("force")
@@ -1337,8 +1400,10 @@ impl Command {
                 model: optional_arg(matches, "model")?,
                 provider: optional_arg(matches, "provider")?,
                 reasoning_effort: optional_arg(matches, "reasoning_effort")?,
+                execution_modes: ExecutionModeArgs::from_matches(matches)?,
                 a2a: optional_arg(matches, "a2a")?,
                 remote_acp: required_arg(matches, "remote_acp")?,
+                structured_completion: required_arg(matches, "structured_completion")?,
                 http_health: required_arg(matches, "http_health")?,
                 http_allowed_origins: matches
                     .get_many::<String>("http_allowed_origin")
@@ -1361,6 +1426,7 @@ impl Command {
                 model: optional_arg(matches, "model")?,
                 provider: optional_arg(matches, "provider")?,
                 reasoning_effort: optional_arg(matches, "reasoning_effort")?,
+                execution_modes: ExecutionModeArgs::from_matches(matches)?,
                 mcp: McpArgs::from_matches(matches)?,
                 session_id: optional_arg(matches, "session_id")?,
                 terminal_auth_login: optional_arg(matches, "terminal_auth_login")?,
@@ -1376,6 +1442,7 @@ impl Command {
                 model: optional_arg(matches, "model")?,
                 provider: optional_arg(matches, "provider")?,
                 reasoning_effort: optional_arg(matches, "reasoning_effort")?,
+                execution_modes: ExecutionModeArgs::from_matches(matches)?,
                 mcp: McpArgs::from_matches(matches)?,
                 resume: optional_arg(matches, "resume")?,
                 force: required_arg(matches, "force")?,
@@ -1391,11 +1458,16 @@ impl Command {
                 model: optional_arg(matches, "model")?,
                 provider: optional_arg(matches, "provider")?,
                 reasoning_effort: optional_arg(matches, "reasoning_effort")?,
+                execution_modes: ExecutionModeArgs::from_matches(matches)?,
                 a2a: optional_arg(matches, "a2a")?,
                 mcp: McpArgs::from_matches(matches)?,
                 resume: matches
                     .contains_id("resume")
                     .then(|| optional_arg(matches, "resume"))
+                    .transpose()?,
+                fork: matches
+                    .contains_id("fork")
+                    .then(|| optional_arg(matches, "fork"))
                     .transpose()?,
                 force: required_arg(matches, "force")?,
             }),
@@ -1416,20 +1488,6 @@ impl ValueEnum for CredentialStoreKind {
             Self::Memory => "memory",
             Self::Keychain => "keychain",
             Self::File => "file",
-        }))
-    }
-}
-
-impl ValueEnum for ReasoningEffortArg {
-    fn value_variants<'a>() -> &'a [Self] {
-        &[Self::Default, Self::Low, Self::Medium, Self::High]
-    }
-    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-        Some(clap::builder::PossibleValue::new(match self {
-            Self::Default => "default",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
         }))
     }
 }
@@ -1481,9 +1539,6 @@ const CONFIG_MIGRATIONS: &[ConfigMigration] = &[
         apply: migrate_credentials_to_shared_store,
     },
     ConfigMigration {
-        apply: migrate_experimental_voice,
-    },
-    ConfigMigration {
         apply: migrate_compaction_policy,
     },
     ConfigMigration {
@@ -1495,7 +1550,25 @@ const CONFIG_MIGRATIONS: &[ConfigMigration] = &[
     ConfigMigration {
         apply: migrate_subagent_harness,
     },
+    ConfigMigration {
+        apply: migrate_execution_modes,
+    },
+    ConfigMigration {
+        apply: migrate_titles,
+    },
 ];
+
+fn migrate_titles(config: &mut toml::Table) {
+    config
+        .entry("titles")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+}
+
+fn migrate_execution_modes(config: &mut toml::Table) {
+    for key in ["ultra", "persistent"] {
+        config.entry(key).or_insert(toml::Value::Boolean(false));
+    }
+}
 
 fn migrate_subagent_harness(config: &mut toml::Table) {
     if let Some(subagent) = config
@@ -1526,18 +1599,6 @@ fn migrate_compaction_policy(config: &mut toml::Table) {
     config
         .entry("compaction")
         .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-}
-
-fn migrate_experimental_voice(config: &mut toml::Table) {
-    let experimental = config
-        .entry("experimental")
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    // Leave malformed shapes intact for strict typed deserialization.
-    if let Some(experimental) = experimental.as_table_mut() {
-        experimental
-            .entry("voice")
-            .or_insert(toml::Value::Boolean(false));
-    }
 }
 
 fn migrate_credentials_to_shared_store(config: &mut toml::Table) {
@@ -1573,6 +1634,8 @@ struct Config {
     skill_poll_interval_seconds: Option<u64>,
     #[serde(default)]
     compaction: kit::compaction::policy::CompactionConfig,
+    #[serde(default)]
+    titles: kit::runtime::TitleConfig,
     #[serde(default, deserialize_with = "deserialize_experimental_config")]
     experimental: ExperimentalConfig,
     request_budget_seconds: Option<kit::request_budget::RequestBudget>,
@@ -1581,7 +1644,12 @@ struct Config {
     provider: Option<kit::ProviderKind>,
     #[serde(default)]
     inference_providers: BTreeMap<String, kit::provider::inference::Config>,
+    #[serde(default, deserialize_with = "deserialize_reasoning_effort")]
     reasoning_effort: Option<kit::ReasoningEffort>,
+    #[serde(default)]
+    ultra: bool,
+    #[serde(default)]
+    persistent: bool,
     a2a: Option<String>,
     capture_error_spans: Option<bool>,
     otel_endpoint: Option<String>,
@@ -1604,6 +1672,13 @@ struct Config {
     config_path: Option<PathBuf>,
 }
 
+fn deserialize_reasoning_effort<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<kit::ReasoningEffort>, D::Error> {
+    kit::ReasoningEffort::from_id(&String::deserialize(deserializer)?)
+        .map_err(serde::de::Error::custom)
+}
+
 fn deserialize_experimental_config<'de, D>(deserializer: D) -> Result<ExperimentalConfig, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1616,9 +1691,6 @@ where
 struct ExperimentalConfig {
     #[serde(default)]
     eval: bool,
-    #[cfg(feature = "tui")]
-    #[serde(default)]
-    voice: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1659,10 +1731,12 @@ impl Config {
                 ));
             }
         };
+        let mut explicit_poll_interval = false;
         let mut missing_subagent_harness = false;
         let parsed = toml::from_str::<toml::Table>(&contents)
             .map_err(|error| format!("could not parse TOML: {error}"))
             .map(|config| {
+                explicit_poll_interval = config.contains_key("skill_poll_interval_seconds");
                 missing_subagent_harness = config
                     .get("subagent")
                     .and_then(toml::Value::as_table)
@@ -1695,6 +1769,12 @@ impl Config {
                 path.display(),
                 kit::BUILTIN_HARNESS,
             );
+        }
+        // The polling-era migration materializes five seconds. Preserve explicit
+        // intervals (including zero), but let native watchers use the runtime
+        // reconciliation default when the original file omitted the key.
+        if !explicit_poll_interval {
+            config.skill_poll_interval_seconds = None;
         }
         config.config_dir = config_dir;
         config.config_path = Some(config_path);
@@ -1736,7 +1816,7 @@ impl Config {
     }
 
     fn reasoning_effort(&self, value: Option<ReasoningEffortArg>) -> Option<kit::ReasoningEffort> {
-        value.map_or(self.reasoning_effort, ReasoningEffortArg::resolved)
+        value.map_or(self.reasoning_effort, |arg| arg.0)
     }
 
     fn a2a(&self, value: Option<String>) -> Option<String> {
@@ -1895,6 +1975,8 @@ enum SessionsAction {
         /// Clear the custom name and restore the generated title.
         clear: bool,
     },
+    /// Preserve fork cursor IDs before downgrading Kit.
+    PrepareCursorDowngrade { session_id: String },
 }
 
 enum Command {
@@ -1924,7 +2006,7 @@ enum Command {
         root: Option<PathBuf>,
         credentials: CredentialArgs,
     },
-    /// List or rename durable sessions for a workspace.
+    /// List and manage durable sessions for a workspace.
     Sessions {
         action: Option<SessionsAction>,
         /// Working directory and project context (defaults to config or `.`).
@@ -1938,12 +2020,14 @@ enum Command {
         model: Option<String>,
         /// Model provider (defaults to config or `openai-subscription`).
         provider: Option<kit::ProviderKind>,
-        /// Reasoning effort (defaults to config or provider default).
+        /// Reasoning effort (defaults to config or automatic).
         reasoning_effort: Option<ReasoningEffortArg>,
+        execution_modes: ExecutionModeArgs,
         /// HTTP listen address. An available loopback port is selected when omitted.
         a2a: Option<String>,
         /// Expose ACP over HTTP/SSE and WebSocket at `/acp`.
         remote_acp: bool,
+        structured_completion: bool,
         http_health: bool,
         http_allowed_origins: Vec<String>,
         /// Do not expose A2A on the HTTP listener.
@@ -1979,6 +2063,7 @@ enum Command {
         provider: Option<kit::ProviderKind>,
 
         reasoning_effort: Option<ReasoningEffortArg>,
+        execution_modes: ExecutionModeArgs,
 
         mcp: McpArgs,
 
@@ -2008,6 +2093,7 @@ enum Command {
         provider: Option<kit::ProviderKind>,
 
         reasoning_effort: Option<ReasoningEffortArg>,
+        execution_modes: ExecutionModeArgs,
 
         mcp: McpArgs,
         /// Resume this persisted session id.
@@ -2032,12 +2118,15 @@ enum Command {
         provider: Option<kit::ProviderKind>,
 
         reasoning_effort: Option<ReasoningEffortArg>,
+        execution_modes: ExecutionModeArgs,
         /// A2A listen address. An available loopback port is selected when omitted.
         a2a: Option<String>,
 
         mcp: McpArgs,
         /// Resume by ID, or open the workspace session picker without an ID.
         resume: Option<Option<String>>,
+        /// Fork by ID, or open the workspace session picker without an ID.
+        fork: Option<Option<String>>,
         /// Override the resumed session's stale lock.
         force: bool,
     },
@@ -2342,12 +2431,28 @@ async fn supervise_serve_with_trigger(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Keep the terminal's signing token out of child processes, including
+    // ACP servers and tools. Do this before starting Tokio or any workers.
+    let token = std::env::var_os("OSC7577_TOKEN");
+    if token.is_some() {
+        // SAFETY: main is still single-threaded at process entry.
+        unsafe { std::env::remove_var("OSC7577_TOKEN") };
+    }
+    // Parse CLI arguments before constructing the multi-thread Tokio runtime and
+    // spawning background workers so `--version`, `--help`, and invalid flags
+    // exit without thread-pool startup overhead.
+    let cli = Cli::parse();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async {
             kit::resilient_fs::start_recovery_worker();
-            let result = run().await;
+            #[cfg(feature = "tui")]
+            if let Some(token) = token.and_then(|t| t.into_string().ok()) {
+                kit::tui::set_program_resume_token(token, cli.replayable);
+            }
+            let result = run_cli(cli).await;
+            kit::flush_retry_log();
             // Finish synchronously: a detached task can be terminated with the process,
             // and timing out spawn_blocking would still make runtime teardown wait.
             kit::resilient_fs::finish_best_effort_recovery(kit::resilient_fs::best_effort_global());
@@ -2358,10 +2463,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             recovery?;
             Ok(())
         })
-}
-
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    run_cli(Cli::parse()).await
 }
 
 async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
@@ -2455,6 +2556,10 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let root = config.root(root);
             match action {
                 None => print!("{}", format_sessions(&kit::session::catalog(&root)?)),
+                Some(SessionsAction::PrepareCursorDowngrade { session_id }) => {
+                    kit::session::prepare_cursor_downgrade(&root, &session_id)?;
+                    println!("Fork cursors for session {session_id} are ready for downgrade");
+                }
                 Some(SessionsAction::Rename {
                     session_id,
                     name,
@@ -2531,8 +2636,10 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             model,
             provider,
             reasoning_effort,
+            execution_modes,
             a2a,
             remote_acp,
+            structured_completion,
             http_health,
             http_allowed_origins,
             no_a2a,
@@ -2589,11 +2696,21 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 config.inference_providers.clone(),
             )?;
             let runtime = kit::Runtime::with_model_override(runtime, model_override)?;
-            let runtime = kit::Runtime::with_compaction(runtime, config.compaction)?;
-            let runtime = kit::Runtime::with_skill_poll_interval(
+            let runtime = kit::Runtime::with_execution_modes(
                 runtime,
-                std::time::Duration::from_secs(config.skill_poll_interval_seconds.unwrap_or(5)),
+                config.mode_defaults(),
+                execution_modes.overrides(),
             )?;
+            let runtime = kit::Runtime::with_structured_completion(runtime, structured_completion)?;
+            let runtime = kit::Runtime::with_compaction(runtime, config.compaction)?;
+            let runtime = kit::Runtime::with_titles(runtime, config.titles)?;
+            let runtime = match config.skill_poll_interval_seconds {
+                Some(seconds) => kit::Runtime::with_skill_poll_interval(
+                    runtime,
+                    std::time::Duration::from_secs(seconds),
+                )?,
+                None => runtime,
+            };
             let runtime = kit::Runtime::with_eval(runtime, config.experimental.eval)?;
             let runtime = kit::Runtime::with_ask_user(runtime, config.ask_user.unwrap_or(true))?;
             let runtime = kit::Runtime::with_hooks(runtime)?;
@@ -2601,6 +2718,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let runtime = kit::Runtime::with_telemetry(runtime, telemetry_settings.clone())?;
             let (harnesses, default_harness) = config.harnesses()?;
             let runtime = kit::Runtime::with_acp_harnesses(runtime, harnesses, default_harness)?;
+            let runtime = kit::Runtime::with_lazy_mcp_initialization(runtime)?;
             let runtime = if mcp.legacy_mcp_config {
                 kit::Runtime::with_mcp_config(
                     runtime,
@@ -2653,6 +2771,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             model,
             provider,
             reasoning_effort,
+            execution_modes,
             mcp,
             session_id,
             terminal_auth_login: _,
@@ -2705,11 +2824,25 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 config.inference_providers.clone(),
             )?;
             let runtime = kit::Runtime::with_model_override(runtime, model_override)?;
+            // Built-in subagents reload the same TOML file as their parent.
+            let runtime = if subagent_depth == 0 {
+                kit::Runtime::with_execution_modes(
+                    runtime,
+                    config.mode_defaults(),
+                    execution_modes.overrides(),
+                )?
+            } else {
+                runtime
+            };
             let runtime = kit::Runtime::with_compaction(runtime, config.compaction)?;
-            let runtime = kit::Runtime::with_skill_poll_interval(
-                runtime,
-                std::time::Duration::from_secs(config.skill_poll_interval_seconds.unwrap_or(5)),
-            )?;
+            let runtime = kit::Runtime::with_titles(runtime, config.titles)?;
+            let runtime = match config.skill_poll_interval_seconds {
+                Some(seconds) => kit::Runtime::with_skill_poll_interval(
+                    runtime,
+                    std::time::Duration::from_secs(seconds),
+                )?,
+                None => runtime,
+            };
             let runtime = kit::Runtime::with_eval(runtime, config.experimental.eval)?;
             let runtime = kit::Runtime::with_ask_user(runtime, config.ask_user.unwrap_or(true))?;
             let runtime = kit::Runtime::with_hooks(runtime)?;
@@ -2723,11 +2856,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let runtime = kit::Runtime::with_hook_parent_event(runtime, ahp_parent_event_id)?;
             let (harnesses, default_harness) = config.harnesses()?;
             let runtime = kit::Runtime::with_acp_harnesses(runtime, harnesses, default_harness)?;
-            let runtime = if matches!(protocol_version, AcpProtocolVersion::V2) {
-                kit::Runtime::with_lazy_mcp_initialization(runtime)?
-            } else {
-                runtime
-            };
+            let runtime = kit::Runtime::with_lazy_mcp_initialization(runtime)?;
             let runtime = if mcp.legacy_mcp_config {
                 kit::Runtime::with_mcp_config(
                     runtime,
@@ -2758,6 +2887,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             model,
             provider,
             reasoning_effort,
+            execution_modes,
             mcp,
             resume,
             force,
@@ -2792,11 +2922,20 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 config.inference_providers.clone(),
             )?;
             let runtime = kit::Runtime::with_model_override(runtime, model_override)?;
-            let runtime = kit::Runtime::with_compaction(runtime, config.compaction)?;
-            let runtime = kit::Runtime::with_skill_poll_interval(
+            let runtime = kit::Runtime::with_execution_modes(
                 runtime,
-                std::time::Duration::from_secs(config.skill_poll_interval_seconds.unwrap_or(5)),
+                config.mode_defaults(),
+                execution_modes.overrides(),
             )?;
+            let runtime = kit::Runtime::with_compaction(runtime, config.compaction)?;
+            let runtime = kit::Runtime::with_titles(runtime, config.titles)?;
+            let runtime = match config.skill_poll_interval_seconds {
+                Some(seconds) => kit::Runtime::with_skill_poll_interval(
+                    runtime,
+                    std::time::Duration::from_secs(seconds),
+                )?,
+                None => runtime,
+            };
             let runtime = kit::Runtime::with_eval(runtime, config.experimental.eval)?;
             let runtime = kit::Runtime::with_ask_user(runtime, config.ask_user.unwrap_or(true))?;
             let runtime = kit::Runtime::with_hooks(runtime)?;
@@ -2804,6 +2943,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let runtime = kit::Runtime::with_telemetry(runtime, telemetry_settings.clone())?;
             let (harnesses, default_harness) = config.harnesses()?;
             let runtime = kit::Runtime::with_acp_harnesses(runtime, harnesses, default_harness)?;
+            let runtime = kit::Runtime::with_lazy_mcp_initialization(runtime)?;
             let runtime = if mcp.legacy_mcp_config {
                 kit::Runtime::with_mcp_config(
                     runtime,
@@ -2858,9 +2998,11 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             model,
             provider,
             reasoning_effort,
+            execution_modes,
             a2a,
             mcp,
             resume,
+            fork,
             force,
         } => {
             if let Some(url) = remote {
@@ -2880,13 +3022,27 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let _ = config.harnesses()?;
             let root = config.root(root);
             let mut stop = kit::tui::Stop::new()?;
-            let resume = match resume {
-                Some(None) => match kit::tui::pick_session(&root, &mut stop).await? {
-                    Some(id) => Some(id),
+            let initial_session = match (resume, fork) {
+                (Some(None), None) => match kit::tui::pick_session(&root, &mut stop).await? {
+                    Some(id) => kit::tui::InitialSession::Resume(id),
                     None => return Ok(()),
                 },
-                Some(Some(id)) => Some(id),
-                None => None,
+                (Some(Some(id)), None) => kit::tui::InitialSession::Resume(id),
+                (None, Some(None)) => match kit::tui::pick_session_with_mode(
+                    &root,
+                    kit::tui::StartupPickerMode::Fork,
+                    &mut stop,
+                )
+                .await?
+                {
+                    Some(id) => kit::tui::InitialSession::Fork(id),
+                    None => return Ok(()),
+                },
+                (None, Some(Some(id))) => kit::tui::InitialSession::Fork(id),
+                (None, None) => kit::tui::InitialSession::New,
+                (Some(_), Some(_)) => {
+                    return Err("--resume and --fork cannot be used together".into());
+                }
             };
             let model_override = model.is_some() || provider.is_some();
             let model = config.model(model);
@@ -2895,10 +3051,8 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let a2a = config.a2a(a2a);
             let credential_storage = mcp.credentials.storage(&config)?;
             let (_, explicit_mcp) = mcp.config_paths(&config)?;
-            let voice_enabled = config.experimental.voice;
             let prepared = stop
                 .until(async {
-                    let _ = config.plugin_runtime(&root).await?;
                     let config_path = config.config_path.clone();
                     tokio::task::spawn_blocking(move || {
                         if let Some(path) = config_path {
@@ -2914,7 +3068,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             };
             prepared?;
-            kit::tui::run_with_reasoning_effort_and_openrouter_key(
+            kit::tui::run_with_initial_session(
                 &root,
                 &model,
                 provider,
@@ -2924,11 +3078,11 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 &credential_storage,
                 &telemetry_settings,
                 openrouter_api_key.as_ref().map(|(key, _)| key),
-                resume.as_deref(),
+                initial_session,
                 force,
-                voice_enabled,
                 model_override,
                 &mut stop,
+                execution_modes.overrides(),
             )
             .await?
         }
@@ -3048,6 +3202,8 @@ mod tests {
             vec!["--resume"],
             vec!["--model", "local-model"],
             vec!["--provider", "openai"],
+            vec!["--ultra"],
+            vec!["--persistent=false"],
         ] {
             let mut args = base.to_vec();
             args.extend(extra);
@@ -3106,10 +3262,39 @@ mod tests {
 
     #[cfg(feature = "tui")]
     #[test]
+    fn tui_resume_only_replays_supported_launches() {
+        for args in [
+            vec!["--credential-store", "file", "--credential-dir", "keys"],
+            vec!["--mcp-config", "servers.json"],
+            vec!["--model", "custom"],
+            vec!["--openrouter-api-key", "private"],
+        ] {
+            let cli = Cli::try_parse_from(["kit", "tui"].into_iter().chain(args)).unwrap();
+            assert!(!cli.replayable);
+        }
+        assert!(
+            !Cli::try_parse_from(["kit", "--request-budget-seconds", "20", "tui"])
+                .unwrap()
+                .replayable
+        );
+        assert!(
+            Cli::try_parse_from(["kit", "tui", "--root", "/tmp", "--resume=-draft"])
+                .unwrap()
+                .replayable
+        );
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
     fn tui_resume_forms_preserve_direct_and_normal_startup() {
         for (args, expected, expected_force) in [
             (vec!["kit", "tui"], None, false),
             (vec!["kit", "tui", "--resume"], Some(None), false),
+            (
+                vec!["kit", "tui", "--resume=-draft"],
+                Some(Some("-draft".to_string())),
+                false,
+            ),
             (vec!["kit", "tui", "--resume", "--force"], Some(None), true),
             (
                 vec!["kit", "tui", "--resume", "s-example"],
@@ -3136,7 +3321,82 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(help.contains("--resume [<RESUME>]"));
+        assert!(help.contains("--fork [<SESSION_ID>]"));
         assert!(help.contains("session picker without an ID"));
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn tui_fork_flag_supports_picker_and_id_and_rejects_conflicts() {
+        for (args, expected) in [
+            (vec!["kit", "tui", "--fork"], Some(None)),
+            (
+                vec!["kit", "tui", "--fork", "session-1"],
+                Some(Some("session-1".to_string())),
+            ),
+            (
+                vec!["kit", "tui", "--fork=-draft"],
+                Some(Some("-draft".to_string())),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(cli.replayable);
+            let Command::Tui { fork, resume, .. } = cli.command else {
+                panic!("expected TUI");
+            };
+            assert_eq!(fork, expected);
+            assert!(resume.is_none());
+        }
+        for conflicting in [
+            vec!["kit", "tui", "--fork", "s1", "--resume", "s2"],
+            vec!["kit", "tui", "--fork", "s1", "--force"],
+            vec![
+                "kit",
+                "tui",
+                "--fork",
+                "s1",
+                "--remote",
+                "https://gateway.example",
+                "--remote-credential-file",
+                "/tmp/cred",
+                "--root",
+                "/tmp",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(conflicting).is_err());
+        }
+    }
+
+    #[test]
+    fn config_titles_defaults_migration_and_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        for text in ["", "model = 'gpt-5.4'", "[titles]"] {
+            fs::write(&path, text).unwrap();
+            let config = Config::load(&path).unwrap();
+            assert!(config.titles.enabled);
+            assert!(!config.titles.cross_provider_fallback);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            let migrated = super::migrate_config(toml::from_str(text).unwrap());
+            assert_eq!(super::migrate_config(migrated.clone()), migrated);
+        }
+        kit::config_editor::set(&path, "titles.cross_provider_fallback", "true").unwrap();
+        assert!(Config::load(&path).unwrap().titles.enabled);
+        kit::config_editor::set(&path, "titles.enabled", "false").unwrap();
+        let config = Config::load(&path).unwrap();
+        assert!(!config.titles.enabled);
+        assert!(config.titles.cross_provider_fallback);
+        kit::config_editor::unset(&path, "titles.enabled").unwrap();
+        assert!(Config::load(&path).unwrap().titles.enabled);
+        for text in [
+            "titles = false",
+            "[titles]\nenabled = 1",
+            "[titles]\ncross_provider_fallback = 'true'",
+            "[titles]\nenable = false",
+        ] {
+            fs::write(&path, text).unwrap();
+            assert!(Config::load(&path).is_err(), "{text}");
+        }
     }
 
     #[test]
@@ -3267,10 +3527,7 @@ mod tests {
 
     #[test]
     fn config_skill_poll_interval_defaults_and_strict_integer() {
-        assert_eq!(
-            Config::default().skill_poll_interval_seconds.unwrap_or(5),
-            5
-        );
+        assert_eq!(Config::default().skill_poll_interval_seconds, None);
         for (text, expected) in [
             ("", 5),
             ("skill_poll_interval_seconds = 5", 5),
@@ -3283,11 +3540,8 @@ mod tests {
             let path = directory.path().join("config.toml");
             fs::write(&path, text).unwrap();
             assert_eq!(
-                Config::load(&path)
-                    .unwrap()
-                    .skill_poll_interval_seconds
-                    .unwrap_or(5),
-                expected
+                Config::load(&path).unwrap().skill_poll_interval_seconds,
+                config.skill_poll_interval_seconds
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
             let migrated = super::migrate_config(toml::from_str(text).unwrap());
@@ -3333,11 +3587,8 @@ mod tests {
         }
         kit::config_editor::unset(&path, "skill_poll_interval_seconds").unwrap();
         assert_eq!(
-            Config::load(&path)
-                .unwrap()
-                .skill_poll_interval_seconds
-                .unwrap_or(5),
-            5
+            Config::load(&path).unwrap().skill_poll_interval_seconds,
+            None
         );
         let updated = fs::read_to_string(&path).unwrap();
         assert!(!updated.contains("skill_poll_interval_seconds"));
@@ -3404,67 +3655,32 @@ mod tests {
         assert!(updated.contains("model = 'new'"));
     }
 
-    #[cfg(feature = "tui")]
     #[test]
-    fn config_experimental_voice_defaults_and_strict_boolean() {
-        assert!(!Config::default().experimental.voice);
-        for (text, expected) in [
-            ("", false),
-            ("[experimental]", false),
-            ("[experimental]\nvoice = true", true),
-            ("[experimental]\nvoice = false", false),
-            ("[experimental]\nfuture = true", false),
+    fn config_experimental_ignores_legacy_voice_key() {
+        for text in [
+            "",
+            "[experimental]",
+            "[experimental]\nvoice = true",
+            "[experimental]\nvoice = false",
+            "[experimental]\nfuture = true",
         ] {
             let config: Config = toml::from_str(text).unwrap();
-            assert_eq!(config.experimental.voice, expected);
+            assert!(!config.experimental.eval);
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("config.toml");
             fs::write(&path, text).unwrap();
-            assert_eq!(Config::load(&path).unwrap().experimental.voice, expected);
+            assert!(!Config::load(&path).unwrap().experimental.eval);
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
             let migrated = super::migrate_config(toml::from_str(text).unwrap());
             assert_eq!(super::migrate_config(migrated.clone()), migrated);
         }
-        for text in [
-            "[experimental]\nvoice = 'true'",
-            "[experimental]\nvoice = 1",
-            "[experimental]\nvoice = 0.0",
-            "[experimental]\nvoice = []",
-            "[experimental]\nvoice = {}",
-            "experimental = true",
-            "experimental = []",
-        ] {
+        for text in ["experimental = true", "experimental = []"] {
             assert!(toml::from_str::<Config>(text).is_err(), "{text}");
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("config.toml");
             fs::write(&path, text).unwrap();
             assert!(Config::load(&path).is_err(), "{text}");
         }
-    }
-
-    #[cfg(feature = "tui")]
-    #[test]
-    fn config_experimental_voice_writer_preserves_settings() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.toml");
-        let original =
-            "# preserved\nmodel = 'old'\n[experimental]\nvoice = true # opt in\nfuture = 'keep'\n";
-        fs::write(&path, original).unwrap();
-        kit::config_editor::set(&path, "model", "'new'").unwrap();
-        let updated = fs::read_to_string(&path).unwrap();
-        assert!(updated.contains("voice = true # opt in"));
-        assert!(updated.contains("future = 'keep'"));
-        assert!(updated.starts_with("# preserved\n"));
-        assert!(Config::load(&path).unwrap().experimental.voice);
-        kit::config_editor::set(&path, "experimental.voice", "false").unwrap();
-        assert!(!Config::load(&path).unwrap().experimental.voice);
-        kit::config_editor::unset(&path, "experimental.voice").unwrap();
-        assert!(!Config::load(&path).unwrap().experimental.voice);
-        assert!(
-            fs::read_to_string(&path)
-                .unwrap()
-                .contains("future = 'keep'")
-        );
     }
 
     #[test]
@@ -3514,6 +3730,7 @@ mod tests {
             vec!["auth", "logout"],
             vec!["sessions"],
             vec!["sessions", "rename"],
+            vec!["sessions", "prepare-cursor-downgrade"],
             vec!["serve"],
             vec!["acp"],
             vec!["prompt"],
@@ -3558,6 +3775,7 @@ mod tests {
             stdio_protocol_version,
             prefer_session_model,
             remote_acp,
+            structured_completion,
             no_a2a,
             no_stdio,
             resume,
@@ -3574,6 +3792,15 @@ mod tests {
             super::AcpProtocolVersion::V1
         ));
         assert!(!remote_acp && !no_a2a && !no_stdio && !resume && !force);
+        assert!(!structured_completion);
+        let structured = Cli::try_parse_from(["kit", "serve", "--structured-completion"]).unwrap();
+        assert!(matches!(
+            structured.command,
+            Command::Serve {
+                structured_completion: true,
+                ..
+            }
+        ));
         assert!(!prefer_session_model);
         assert!(!mcp.no_configured_mcp_config && !mcp.legacy_mcp_config);
         assert!(mcp.credentials.credential_store.is_none());
@@ -3768,6 +3995,106 @@ mod tests {
     }
 
     #[test]
+    fn execution_modes_use_independent_boolean_defaults() {
+        let args = super::ExecutionModeArgs::default();
+        for (text, ultra, persistent) in [
+            ("", false, false),
+            ("ultra = true", true, false),
+            ("persistent = true", false, true),
+            ("ultra = false\npersistent = true", false, true),
+        ] {
+            let migrated = super::migrate_config(toml::from_str(text).unwrap());
+            assert_eq!(super::migrate_config(migrated.clone()), migrated);
+            let config: Config = migrated.try_into().unwrap();
+            assert_eq!(
+                args.overrides().apply(config.mode_defaults()),
+                kit::ExecutionModes { ultra, persistent }
+            );
+        }
+        for text in [r#"ultra = "true""#, "persistent = 1"] {
+            let migrated = super::migrate_config(toml::from_str(text).unwrap());
+            assert!(migrated.try_into::<Config>().is_err());
+        }
+    }
+
+    #[test]
+    fn execution_mode_flags_override_config_without_consuming_the_prompt() {
+        let config: Config = toml::from_str("ultra = true\npersistent = true").unwrap();
+        let defaults = Config::default();
+        for command in [
+            "serve",
+            "acp",
+            "prompt",
+            #[cfg(feature = "tui")]
+            "tui",
+        ] {
+            for (config, flags, ultra, persistent) in [
+                (&config, vec![], true, true),
+                (&config, vec!["--ultra=false"], false, true),
+                (&config, vec!["--persistent=false"], true, false),
+                (&defaults, vec!["--ultra", "--persistent"], true, true),
+            ] {
+                let mut argv = vec!["kit", command, "--reasoning-effort", "high"];
+                argv.extend(flags);
+                if command == "prompt" {
+                    argv.push("hello");
+                }
+                let cli = Cli::try_parse_from(argv).unwrap();
+                let modes = match cli.command {
+                    Command::Serve {
+                        execution_modes, ..
+                    }
+                    | Command::Acp {
+                        execution_modes, ..
+                    }
+                    | Command::Prompt {
+                        execution_modes, ..
+                    } => execution_modes,
+                    #[cfg(feature = "tui")]
+                    Command::Tui {
+                        execution_modes, ..
+                    } => execution_modes,
+                    _ => panic!("unexpected command"),
+                };
+                assert_eq!(
+                    modes.overrides().apply(config.mode_defaults()),
+                    kit::ExecutionModes { ultra, persistent }
+                );
+            }
+        }
+        assert!(Cli::try_parse_from(["kit", "serve", "--ultra=bad"]).is_err());
+    }
+
+    #[test]
+    fn reasoning_effort_accepts_model_ids_and_explicit_default() {
+        let config: Config = toml::from_str(r#"reasoning_effort = "xhigh""#).unwrap();
+        assert_eq!(config.reasoning_effort(None).unwrap().as_str(), "xhigh");
+        for (id, expected) in [
+            ("new_level", Some("new_level")),
+            ("default", Some("default")),
+            ("auto", None),
+        ] {
+            let cli = Cli::try_parse_from(["kit", "serve", "--reasoning-effort", id]).unwrap();
+            let Command::Serve {
+                reasoning_effort, ..
+            } = cli.command
+            else {
+                panic!("expected serve command");
+            };
+            let resolved = config.reasoning_effort(reasoning_effort);
+            let saved: Config = toml::from_str(&format!("reasoning_effort = '{id}'")).unwrap();
+            assert_eq!(saved.reasoning_effort(None), resolved);
+            assert_eq!(
+                resolved.as_ref().map(kit::ReasoningEffort::as_str),
+                expected
+            );
+        }
+        for id in ["bad id", "persistent", "ultra"] {
+            assert!(Cli::try_parse_from(["kit", "serve", "--reasoning-effort", id]).is_err());
+        }
+    }
+
+    #[test]
     fn config_file_supplies_defaults_and_cli_values_win() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
@@ -3809,11 +4136,11 @@ credential_dir = "/configured/credentials"
             Some(kit::ReasoningEffort::Medium)
         );
         assert_eq!(
-            config.reasoning_effort(Some(ReasoningEffortArg::High)),
+            config.reasoning_effort(Some(ReasoningEffortArg(Some(kit::ReasoningEffort::High)))),
             Some(kit::ReasoningEffort::High)
         );
         assert_eq!(
-            config.reasoning_effort(Some(ReasoningEffortArg::Default)),
+            config.reasoning_effort(Some(ReasoningEffortArg(None))),
             None
         );
         assert_eq!(config.a2a(None).as_deref(), Some("127.0.0.1:7331"));
@@ -4364,11 +4691,35 @@ future_option = true
             preview: Some("Fix tests in the catalog".into()),
             is_subagent: false,
             updated_at: 0,
+            session_incarnation: None,
+            forked_from: None,
+            forked_from_incarnation: None,
         }]);
         assert_eq!(
             output,
             "UPDATED\tID\tTITLE\tPREVIEW\n1970-01-01T00:00:00.000Z\tsession-1\tOAuth token bug\tFix tests in the catalog\n"
         );
+    }
+
+    #[test]
+    fn sessions_prepare_cursor_downgrade_requires_session_id_and_accepts_root() {
+        let cli = Cli::try_parse_from([
+            "kit",
+            "sessions",
+            "prepare-cursor-downgrade",
+            "s-abc123",
+            "--root",
+            "/tmp/project",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Sessions {
+                action: Some(SessionsAction::PrepareCursorDowngrade { session_id }),
+                root: Some(root),
+            } if session_id == "s-abc123" && root == std::path::Path::new("/tmp/project")
+        ));
+        assert!(Cli::try_parse_from(["kit", "sessions", "prepare-cursor-downgrade"]).is_err());
     }
 
     #[test]
@@ -4592,7 +4943,7 @@ future_option = true
             for setting in [
                 "Default model ID",
                 "Model provider: openai-subscription, openrouter, speakeasy, anthropic, gemini",
-                "Reasoning effort: low, medium, high; unset for provider default",
+                "Model-supported reasoning effort; unset for automatic mode hints, `default` for provider default",
                 "A2A listener bind address (e.g. 127.0.0.1:7331)",
                 "Credential backend: memory, keychain, file",
                 "Directory for the file credential backend",
@@ -4950,7 +5301,8 @@ future_option = true
             Cli::try_parse_from(["kit", "prompt", "--reasoning-effort", "default", "hello",])
                 .is_ok()
         );
-        assert!(Cli::try_parse_from(["kit", "acp", "--reasoning-effort", "extreme"]).is_err());
+        assert!(Cli::try_parse_from(["kit", "acp", "--reasoning-effort", "extreme"]).is_ok());
+        assert!(Cli::try_parse_from(["kit", "acp", "--reasoning-effort", "bad id"]).is_err());
         assert!(Cli::try_parse_from(["kit", "serve", "--no-a2a"]).is_err());
         assert!(Cli::try_parse_from(["kit", "serve", "--no-stdio"]).is_err());
         assert!(Cli::try_parse_from(["kit", "serve", "--remote-acp"]).is_ok());

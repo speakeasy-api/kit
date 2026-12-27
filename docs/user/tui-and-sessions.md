@@ -10,14 +10,16 @@ Start an interactive session at a project root with the installed binary:
 kit tui --root /path/to/project
 ```
 
-Open the session picker at startup, or resume a known ID directly:
+Open the session picker at startup, or resume or fork a known ID directly:
 
 ```sh
 kit tui --root /path/to/project --resume
 kit tui --root /path/to/project --resume <session-id>
+kit tui --root /path/to/project --fork
+kit tui --root /path/to/project --fork <session-id>
 ```
 
-Without an ID, `--resume` opens the same workspace-scoped, newest-first picker as `/sessions`, with the same session names, selection, and inline rename interactions. It resolves `--root` and configured root defaults just like normal startup. No new persisted session is created to display the picker; a session is resumed only after selection. Plain `kit tui` still starts normally.
+Without an ID, `--resume` and `--fork` open the same workspace-scoped picker as `/sessions`, with the same session names, selection, and inline rename interactions. The picker orders session families by most recent activity and groups forks beneath their parent session, so when the newest session is a fork its older parent appears first as the family root. `--fork` creates a new independent session from the selected conversation's saved history, leaving the original session intact; it cannot be combined with `--resume`, `--force`, or `--remote`. It resolves `--root` and configured root defaults just like normal startup. No new persisted session is created to display the picker; a session is opened only after selection. Plain `kit tui` still starts normally.
 
 At the top-level picker, `Esc` or `Ctrl+C` cancels startup and exits successfully without creating or resuming a session; `Esc` during inline rename only cancels the rename. An empty catalog reports that the workspace has no resumable sessions and exits successfully. Catalog read failures report an actionable error and exit unsuccessfully. If the selected session disappears, becomes invalid, or is locked before resume, Kit reports the resume error rather than starting a new session.
 
@@ -30,9 +32,19 @@ kit sessions rename <session-id> --clear --root /path/to/project
 kit tui --root /path/to/project --resume <session-id>
 ```
 
-The catalog requires an existing directory and is workspace-filtered and newest-first. It reports each durable top-level session ID and updated time; sessions created as subagents are omitted based on structured origin metadata in their initial transcript. Sessions created before Kit recorded that metadata remain visible. Filtering affects discovery only; a known omitted ID can still be resumed explicitly. The generated title comes from the earliest retained useful user text so compaction does not rename a session; the preview describes the current retained history. A custom display name overrides that title in CLI, TUI, and ACP listings without changing the immutable session ID or preview. Names may contain Unicode, are trimmed, may be at most 100 characters, and may not contain line breaks or terminal control characters. Use `--clear` to restore the generated title.
+The catalog requires an existing directory and is workspace-filtered and newest-first. It reports each durable top-level session ID and updated time; sessions created as subagents are omitted based on structured origin metadata in their initial transcript. Sessions created before Kit recorded that metadata remain visible. Filtering affects discovery only; a known omitted ID can still be resumed explicitly. The title stays the same through compaction. The preview describes the current retained history. A custom display name overrides that title in CLI, TUI, and ACP listings without changing the immutable session ID or preview. Names may contain Unicode, are trimmed, may be at most 100 characters, and may not contain line breaks or terminal control characters. Use `--clear` to restore the generated title.
 
 A session ID must be 1–128 ASCII letters, digits, `-`, or `_`. `kit prompt` uses the same durable sessions: it prints `session_id: <id>` after its answer, and that ID can be continued by either `kit prompt --resume <session-id>` or `kit tui --resume <session-id>`.
+
+## Automatic session titles
+
+Kit initially shows a prompt excerpt for a new top-level session. By default, Kit requests a title in the background and saves it when it’s ready. ACP clients receive the title on the next metadata refresh. If the request fails or the session ends first, Kit keeps the excerpt without retrying. A one-shot `kit prompt` does not wait for a title.
+
+Kit sends up to 1,000 characters of your first accepted prompt to the same provider. Kit prefers a low-cost model for direct connections and uses your conversation model with a [subscription proxy](subscription-proxy.md) or [workload identity](workload-inference.md). The request can count toward usage or incur API charges. On Speakeasy, the session’s project can reject the model or record the request as a separate chat.
+
+If an agent hook edits the prompt, Kit uses the edited text. Kit excludes rejected prompts and context added by hooks from title requests. The separate title request does not run agent hooks again.
+
+To keep the excerpt without making a title request, run `kit config set titles.enabled false` and restart Kit. Kit accepts `titles.cross_provider_fallback` for compatibility but ignores it. Title requests always stay with the session provider.
 
 ## Recovering from full storage
 
@@ -154,7 +166,7 @@ The dock above the composer holds everything alive outside the current turn: a `
 
 ## Monitor subagents in the agent roster
 
-Press `Ctrl+R` or enter the exact local command `/agents` while idle to toggle the agent roster. The roster keeps its own visibility and scroll position. The roster covers every subagent observable to the current top-level Kit process tree, whether its call is foreground or background and regardless of the focused transcript block or tool call. Direct children are tree roots, and nested Kit descendants appear immediately beneath their parent at arbitrary depth in an always-expanded tree. Siblings retain lifecycle/creation/ID ordering within each parent, so an active child remains grouped beneath an idle parent instead of moving across subtrees. A descendant whose parent event has not arrived temporarily appears as a root with `Name · via Parent` and automatically reparents when the parent arrives. Generic ACP has no portable child-session enumeration, so agents created privately inside a generic harness cannot appear unless the harness forwards compatible Kit runtime events.
+Press `Ctrl+R` or enter the exact local command `/agents` while idle to toggle the agent roster. The roster keeps its own visibility and scroll position. The roster covers every subagent observable to the current top-level Kit process tree, whether its call is foreground or background and regardless of the focused transcript block or tool call. Direct children are tree roots, and nested Kit descendants appear immediately beneath their parent at arbitrary depth in an always-expanded tree. Siblings retain lifecycle/creation/ID ordering within each parent, so an active child remains grouped beneath an idle parent instead of moving across subtrees. A descendant whose parent event has not arrived temporarily appears as a root with `Name · via Parent` and automatically reparents when the parent arrives. Generic ACP has no portable child-session enumeration, so agents created privately inside a generic harness cannot appear unless the harness announces them as ACP subagent sessions.
 
 Press `Ctrl+G` to move keyboard focus to or from the root agent roster. Use `Up` and `Down` to select an agent and `Enter` to inspect it, or click its row. The selected row is highlighted. On narrow terminals, keyboard roster focus exposes a compact, selectable roster.
 
@@ -180,12 +192,16 @@ Wide terminals show the roster beside the transcript. Narrow terminals show a co
 
 ## Manage sessions and compact from the TUI
 
-The TUI handles `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/usage`, and `/agents` as exact local slash-command tokens. It also discovers agent commands through ACP and highlights them without interpreting them locally:
+The TUI handles `/new`, `/clear`, `/fork`, `/branch`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/ultra`, `/persistent`, `/pursue`, `/usage`, and `/agents` as exact local slash-command tokens. It also discovers agent commands through ACP and highlights them without interpreting them locally:
 
 ```text
 /clear
 /new
 /new Start by reviewing the tests
+/fork
+/fork Try an alternative implementation
+/branch
+/branch parser
 /resume <session-id>
 /sessions
 /close
@@ -194,6 +210,10 @@ The TUI handles `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/
 /model
 /effort
 /effort high
+/ultra on
+/pursue Fix the failing tests and verify the changes
+/pursue
+/persistent off
 /usage
 /usage openrouter
 /agents
@@ -201,9 +221,17 @@ The TUI handles `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/
 
 `/usage [provider]` displays provider usage and quota as local informational output, using the credential storage and OpenRouter key resolved when this TUI launched. It does not send a model prompt or query a remote agent’s credentials. The check runs in the background, so input and model updates remain responsive. It is available while idle or during a turn; repeated requests are ignored while a check is in progress. Omit the provider to check authenticated supported providers. See [provider usage](getting-started-and-configuration.md#provider-usage).
 
-The other commands listed above are available only while the session is idle. `/agents` toggles the agent roster without starting a model turn. `/clear` clears conversation context by starting a fresh persisted session rather than compacting the old conversation. It keeps the active-session layout with an empty transcript, without returning to the welcome screen. `/new` also starts a fresh persisted session, but returns to the welcome screen when no first prompt is supplied. Both commands close the current session and clear the visible transcript without deleting or altering the previous session, which remains resumable by its ID. Text following `/new` or `/clear` becomes the new session's first prompt. `/resume <session-id>` closes the current session, resumes the requested durable session, and replays its transcript; selecting the already-active ID is a no-op. `/sessions` opens a visible newest-first selector for the same workspace. Up and Down move, Enter uses the existing resume flow, `R` opens an inline rename field, and Esc cancels renaming or closes the dialog. Submit an empty rename and confirm to clear the custom name. After a save, the picker remains open on the selected session and refreshes its displayed name. `/close` closes the current session and exits the TUI.
+Except for `/usage` and `/persistent`, the commands listed above are available only while the session is idle. `/agents` toggles the agent roster without starting a model turn. `/clear` clears conversation context by starting a fresh persisted session rather than compacting the old conversation. It keeps the active-session layout with an empty transcript, without returning to the welcome screen. `/new` also starts a fresh persisted session, but returns to the welcome screen when no first prompt is supplied. Both commands close the current session and clear the visible transcript without deleting or altering the previous session, which remains resumable by its ID. Text following `/new` or `/clear` becomes the new session's first prompt. `/fork` creates a new independent session containing the current conversation's settled history, switches to the fork, and preserves the original session intact; text following `/fork` is submitted as the next prompt on the forked session. `/branch [query]` opens a picker for earlier safe branch points in the current conversation (before a committed user prompt, after a completed assistant reply, or after a completed tool batch) using the session cursors announced by the agent. By default the picker lists prompts; press `Tab` to toggle between prompts and all branch points, type to filter, `Up`/`Down` to select, and `Esc` to close. Choosing a user prompt loads its text into the composer in a provisional branch state without creating a session yet: edit the prompt and press `Enter` to fork at that point and send the revised prompt, or press `Esc` to cancel and restore your parked draft and attachments. Choosing an assistant reply or completed tool batch forks immediately at that point and switches to the new session. Forking and branching require settled background work and active subagents, and change conversation context only (files and external effects are not rolled back). Forked sessions record their parent session ID and session incarnation as backward-compatible transcript record metadata (remaining readable by schema-8 Kit versions) and expose `dev.kit.session_incarnation`, `dev.kit.forked_from`, and `dev.kit.forked_from_incarnation` in ACP v2 `session/list` `_meta`. `/resume <session-id>` closes the current session, resumes the requested durable session, and replays its transcript; selecting the already-active ID is a no-op. `/sessions` opens a visible selector for the same workspace ordered by most recent family activity, grouping forks under their parent session (orphaned forks remain at top level and show their parent ID in row details). Up and Down move, Enter uses the existing resume flow, `F` forks the selected session into a new independent session and opens it, `R` opens an inline rename field, and Esc cancels renaming or closes the dialog. Submit an empty rename and confirm to clear the custom name. After a save, the picker remains open on the selected session and refreshes its displayed name. `/close` closes the current session and exits the TUI.
 
-`/model` opens the model selector on a provider list; Enter on a provider shows that provider's models. Once the session is open, providers that Kit can sign in to but that have no credentials yet are listed greyed out below the signed-in ones. Enter on one starts its terminal sign-in, the same flow as `/login <method>`, and is available only while the session is idle; after a successful sign-in, the selector reopens on that provider's models with the same Tab setting. Typing searches only the current page, and the search clears when you move between pages. Esc returns from the model list to the provider list, and closes the selector from the provider list. `/effort` opens the advertised ACP reasoning-effort selector; `/effort default|low|medium|high` selects directly. In either dialog, Tab toggles saving the selection to `~/.kit/config.toml`, Enter selects, and Esc closes. Saving `default` removes top-level `reasoning_effort`; other values update it without replacing unrelated TOML. New sessions start from the resolved CLI/TOML default. Durable sessions remember their reasoning-effort selection, including an explicit provider `default`, and restore it on load or resume even if the process default has changed. Older transcripts without a recorded effort continue to use the process default. Forks inherit the source session’s current effort. Saving to TOML changes the default for future sessions; it is not required to retain the effort of the current session. Reasoning-effort records require a Kit version that understands transcript schema 6; older versions reject these records rather than silently discard the saved selection.
+Use `/pursue` while idle to keep working on the current conversation’s goal. To give Kit a specific goal, type it after the command. Both forms enable Persistent mode and start work in the current session. The mode stays on for later prompts.
+
+- To finish the current assignment and then stop, enter `/persistent off`. If Kit is still finding the next assignment, it finishes selecting and implementing that assignment.
+- To interrupt immediately, cancel. Cancellation does not change the mode.
+- To keep working after the current assignment, enter `/persistent on`. When idle, this changes the mode without starting work.
+
+Use `/ultra` while idle or `/persistent` at any time to toggle [execution modes](getting-started-and-configuration.md#use-ultra-and-persistent-together-or-separately). Changes apply to the current session and its user-created forks. Active modes appear in the status line. New durable sessions record both settings, even when off. Opening these sessions requires a Kit version that supports transcript schema 8.
+
+`/model` opens the model selector on a provider list; Enter on a provider shows that provider's models. Once the session is open, providers that Kit can sign in to but that have no credentials yet are listed greyed out below the signed-in ones. Enter on one starts its terminal sign-in, the same flow as `/login <method>`, and is available only while the session is idle; after a successful sign-in, the selector reopens on that provider's models with the same Tab setting. Typing searches only the current page, and the search clears when you move between pages. Esc returns from the model list to the provider list, and closes the selector from the provider list. `/effort` opens the advertised ACP reasoning-effort selector; `/effort <level>` selects a listed level directly. For ChatGPT subscriptions, the choices depend on the selected model’s catalog entry. In either dialog, Tab toggles saving the selection to `~/.kit/config.toml`, Enter selects, and Esc closes. Kit saves the current effort with a ChatGPT subscription model, or when the saved effort is unavailable for the selected model. Saving a non-default effort also saves the current model and provider if the saved model does not support that effort or is a different ChatGPT subscription model whose presets Kit cannot verify. Saving `auto` removes top-level `reasoning_effort` and allows mode hints. Saving `default` explicitly keeps provider defaults even when modes are on. Other values set the selected level without replacing unrelated TOML. New sessions start from the resolved CLI/TOML default. Durable sessions remember their reasoning-effort selection, including an explicit provider `default`, and restore it on load or resume even if the process default has changed. Older transcripts without a recorded effort continue to use the process default. Forks inherit the source session’s current effort. Saving to TOML changes the default for future sessions; it is not required to retain the effort of the current session. Kit reads older reasoning-effort records. A legacy `default` selection restores as automatic, while a legacy catalog level named `auto` appears as `wire:auto`.
 
 Durable sessions also remember their model and restore it on load or resume, even if the configured default has changed. Forks inherit the source session's current model. An explicit `--model` or `--provider` on the command that resumes a session overrides the remembered model and replaces it. If Kit can show that the remembered model is unusable, because its provider has no credentials or a successful model listing omits it, the session uses the configured default for that attachment and Kit reports a warning; the remembered model stays on record and returns if it becomes available again. A failed listing proves nothing, so Kit keeps the remembered model. Older transcripts without a remembered model use the configured default. Model records require a Kit version that understands transcript schema 7; older versions reject them.
 
@@ -219,13 +247,14 @@ The ACP server advertises `compact` for every new session. The TUI submits `/com
 
 ## Persisted transcripts and session files
 
-Kit stores durable JSONL transcripts, locks, and session-associated fatal error logs in:
+Kit stores durable JSONL transcripts, locks, and session diagnostics in:
 
 ```text
 ~/.kit/sessions/w-<workspace-hash>/<session-id>.jsonl
 ~/.kit/sessions/w-<workspace-hash>/<session-id>.lock
 ~/.kit/sessions/w-<workspace-hash>/<session-id>.metadata.json
 ~/.kit/errors/<session-id>/<event-id>.json
+~/.kit/errors/<session-id>/precompaction.jsonl
 ```
 
 The workspace hash is the BLAKE3 digest of the canonical workspace-root path. It keeps identical session IDs in different workspaces in separate storage directories. The optional metadata sidecar stores only the custom display name, is replaced atomically, and does not modify or lock the append-only transcript. Missing or malformed metadata falls back to the generated title without hiding the session.
@@ -242,11 +271,25 @@ Older sessions stored directly under `~/.kit/sessions` or under `<root>/.kit/ses
 
 ACP v1 clients restore a closed durable session with `session/load` and discover sessions with the optional `session/list` capability. ACP v2 clients use `session/list` and `session/resume`. Both list variants use the same newest-first catalog, optional exact-cwd filter, and opaque `offset:<n>` pagination cursors, and return titles and RFC 3339 updated times. Both versions use the exact durable session ID and return the same model and reasoning configuration options as `session/new`.
 
+To fork a conversation from an ACP v2 client, send `session/fork` with the source session ID and its workspace as `cwd`. Omit `cursorId` to fork the entire conversation, or pass a `cursorId` announced by Kit via `CursorUpdate` (with `capabilities.fork`) to fork at that earlier safe boundary (before a committed user message, after a completed assistant reply, or after a completed tool-call batch). Unknown, cross-session, incomplete-batch, or compacted-away cursors are rejected with `-32602` rather than falling back to a whole-session fork. For cross-server forks, wait for the current turn to finish if you need its latest output.
+
+When upgrading Kit, restart both servers before forking an open session. Older writers can expose a session before creation succeeds. If you cannot upgrade the source server, close the source session before forking it.
+
 Session discovery and restoration are isolated to the server's canonical workspace root. The primary `cwd` must match that root. ACP `session/new`, `session/load`, `session/resume`, and supported `session/fork` requests can also supply `additionalDirectories`: absolute paths to existing project directories. Kit canonicalizes and deduplicates these paths, loads their ancestor `AGENTS.md` instructions as session context, and reports the roots in `SessionInfo`. Additional roots are not a filesystem allowlist and do not change the default tool cwd, configuration, or durable session namespace. Each attachment supplies its complete additional-root set; an empty list clears prior extra roots. These roots are persisted as extensible transcript metadata, so old sessions without that metadata report an empty list. Legacy transcripts under a project-local `.kit/sessions` directory follow the same migration and root checks as CLI resume; they do not make a same-named session visible from another workspace. Old global transcripts without workspace metadata are excluded from discovery in every workspace, but an explicit resume by ID remains supported and binds the transcript to that workspace. An individually malformed or concurrently incomplete transcript is omitted from catalog results without preventing valid sessions from being listed; explicit resume remains strict and reports its error.
 
 An arbitrary ACP load or resume never applies the server process's configured `--force` setting. The one exception is the initial resume requested by `kit tui --resume [<id>] --force`: only the explicitly named or picker-selected session may use the stale-lock override. If another live Kit instance owns the session lock, restoration fails instead of taking over the session. A missing or invalid ID also fails normally. After the session closes and releases its lock, an ACP client can restore it again.
 
 Before the restoration response, Kit replays the canonical transcript as ordered ACP updates for representable user text and attachments, assistant text and thoughts, and tool calls and results. Internal instructions, ambient context, notifications, and provider-specific content are not replayed to the client, but remain in the model transcript. Because compaction replaces the canonical transcript, restoring a compacted session replays its canonical summary history rather than the superseded pre-compaction items. After the restoration response, Kit sends a usage update with the latest recorded context occupancy when the context window is known: the window advertised for the selected model, or otherwise the window recorded with that usage if it belongs to that model. Changing models also refreshes this update with the new model's window when it is advertised.
+
+### Preserve ACP fork cursor IDs before downgrading Kit
+
+If you need published `cursorId` values to keep working in a Kit version that predates cursor journals, close each affected durable session and run this command for it **with the newer Kit** before downgrading:
+
+```sh
+kit sessions prepare-cursor-downgrade <session-id> --root /path/to/project
+```
+
+You can repeat the command safely. If you run more turns, close the session and run it again. Snapshot-only saves already use the compatible v1 format. The command succeeds even if the session has no cursor file. It fails if the session is locked or unknown, or if a complete cursor record is malformed.
 
 ### Session locks, `--resume`, and `--force`
 
@@ -274,7 +317,11 @@ For top-level persistent sessions, Kit can prepare a checkpoint in the backgroun
 
 For a 100,000-token window with default settings, Kit can prepare at 70,000 tokens and apply at 80,000. For a 1,000,000-token window with a 55% threshold and a 200,000-token ceiling, it can prepare at 180,000 and apply at 200,000. Background preparation does not itself replace canonical history. A prepared checkpoint must still match the captured conversation prefix and model selection. New messages, including media and file references, remain in the retained tail; their serialized size does not cause Kit to discard the checkpoint. Unavailable or invalidated preparation falls back to foreground compaction. Background preparation is disabled for delegated sessions, nonpersistent sessions, and when a `compact` hook observes or intercepts compaction. Preparation is best effort, not a guarantee of lower latency or model cost: a prepared summary can become unusable or fail, and foreground work may still be needed. See [compaction configuration](getting-started-and-configuration.md#configure-automatic-compaction) for accepted values and commands.
 
-Each background preparation has a total deadline from when it starts, using `request_budget_seconds` (60 seconds by default), including on the ChatGPT subscription backend. Reaching the apply threshold does not restart that budget. If preparation expires, Kit cancels it and uses foreground compaction; a checkpoint completed within the budget remains reusable afterward. Failed or cancelled preparation can retry after a new usage report, turn, or model selection, with at most two attempts before successful compaction resets the limit. Successful prepared checkpoints are retained rather than refreshed on each usage report.
+Each background attempt has its own timeout, set by `compaction.precompute_timeout_seconds` (300 seconds by default), independent of `request_budget_seconds`. The clock starts when preparation begins, including on the ChatGPT subscription backend. Reaching the apply threshold does not restart it. If preparation times out, Kit cancels it and falls back to foreground compaction when needed. A checkpoint completed in time remains reusable afterward.
+
+After a failed or cancelled attempt, Kit can try again on a new usage report, turn, or model selection. Kit makes at most three background attempts before successful compaction resets the limit. It keeps a successful checkpoint instead of refreshing it on each usage report.
+
+If Kit keeps compacting in the foreground, check `~/.kit/errors/<session-id>/precompaction.jsonl` for background preparation events. A `completed` outcome means Kit prepared a checkpoint; `reused` means Kit accepted it. When a provider rejects a request for exceeding the context window, Kit skips pending preparation (`pending_at_recovery`) and rejects checkpoints missing the latest user directive (`missing_directive`). Both cases leave time for a fresh summary. Kit queues diagnostics in order and can drop events if the queue fills. If you see `timed_out` or `wait_timed_out`, increase `precompute_timeout_seconds` or adjust the margins to start preparation earlier.
 
 Automatic compaction drops historical reasoning, summarizes an older prefix into a structured coding checkpoint, and preserves bootstrap `System` and `Context` items plus a recent tail targeting approximately 8,000 tokens (smaller for short context windows or large bootstrap instructions). An indivisible recent item or tool round can exceed that target so call/result pairs remain valid. The split never separates a tool call from its result. Historical tool results are aggressively truncated, while the three newest results receive a larger bounded allowance. Inline media and file payloads are replaced with bounded placeholders in the summary request; durable URI and artifact references remain available to the summarizer without embedding their bytes. Each rendered item has a fixed byte limit, and the conversation prompt has a conservative byte budget that reserves at least half of the provider's context window for instructions, framing, and output. Later checkpoints fold in the previous checkpoint while preferring newer facts. Manual `/compact` uses the same retention policy; optional text after the command becomes the next user input. A successful durable-session compaction is appended as a canonical transcript replacement, so resuming uses the compacted history. The TUI shows the lifecycle and adds `context compacted` after a real replacement.
 

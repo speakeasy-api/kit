@@ -1,0 +1,174 @@
+name: Setup Rust CI with Sticky Disk
+description: Mounts a per-job Blacksmith sticky disk, runs pre-check disk recovery, provisions the pinned Rust toolchain from mise.toml, caches cargo-nextest, and restores content-addressed source mtimes.
+
+inputs:
+  cache-key:
+    description: Unique per-job cache key suffix (e.g. test-core, lint, build-linux).
+    required: true
+  install-nextest:
+    description: Whether to ensure cargo-nextest is installed and cached on the sticky disk.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Mount sticky disk
+      uses: useblacksmith/stickydisk@v1
+      with:
+        key: kit-ci-${{ inputs.cache-key }}-v1
+        path: ${{ runner.temp }}/ci-cache
+        # Server-side enforcement requires Blacksmith Sticky Disk Branch
+        # Protection to be enabled for this repository so PR checkouts can only
+        # hydrate isolated clones and never overwrite main's executable cache.
+        # On authorized main pushes, commit=true ensures updated manifests and
+        # equal-size rebuilds are always published (unlike allocation-delta
+        # on-change mode).
+        commit: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
+
+    - name: Pre-check sticky disk health before provisioning writes
+      shell: bash
+      env:
+        CI_CACHE_DIR: ${{ runner.temp }}/ci-cache
+      run: |
+        set -euo pipefail
+        python3 scripts/sweep-cargo-target.py --pre-check \
+          --cargo-home "$CI_CACHE_DIR/cargo" \
+          "$CI_CACHE_DIR/target"
+
+    - name: Configure Cargo, Rustup, and pinned Rust toolchain
+      id: toolchain
+      shell: bash
+      env:
+        INSTALL_NEXTEST: ${{ inputs.install-nextest }}
+        NEXTEST_VERSION: "0.9.140"
+        CI_CACHE_DIR: ${{ runner.temp }}/ci-cache
+      run: |
+        set -euo pipefail
+
+        CARGO_HOME="$CI_CACHE_DIR/cargo"
+        RUSTUP_HOME="$CI_CACHE_DIR/rustup"
+        CARGO_TARGET_DIR="$CI_CACHE_DIR/target"
+        mkdir -p "$CARGO_HOME/bin" "$RUSTUP_HOME" "$CARGO_TARGET_DIR"
+
+        # Single source of truth: parse pinned Rust version, profile, components,
+        # and targets from mise.toml (supporting string and array option forms).
+        eval "$(python3 scripts/parse-mise-rust.py mise.toml)"
+
+        {
+          echo "CI_CACHE_DIR=$CI_CACHE_DIR"
+          echo "CARGO_HOME=$CARGO_HOME"
+          echo "RUSTUP_HOME=$RUSTUP_HOME"
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION"
+          echo "CARGO_INCREMENTAL=1"
+          echo "CARGO_TERM_COLOR=always"
+        } >> "$GITHUB_ENV"
+
+        export CARGO_HOME RUSTUP_HOME CARGO_TARGET_DIR RUSTUP_TOOLCHAIN="$RUST_VERSION"
+
+        find_toolchain_dir() {
+          [ -f "$RUSTUP_HOME/.kit-toolchain-spec" ] || return 1
+          [ "$(cat "$RUSTUP_HOME/.kit-toolchain-spec")" = "$RUST_SPEC" ] || return 1
+          local dir bin
+          local -a req_bins=()
+          IFS=',' read -ra req_bins <<< "$RUST_REQUIRED_BINS"
+          for dir in "$RUSTUP_HOME/toolchains/${RUST_VERSION}-"*; do
+            [ -d "$dir/bin" ] || continue
+            local ok=true
+            for bin in ${req_bins[@]+"${req_bins[@]}"}; do
+              if [ -n "$bin" ] && [ ! -x "$dir/bin/$bin" ]; then
+                ok=false
+                break
+              fi
+            done
+            if [ "$ok" = true ]; then
+              printf '%s\n' "$dir"
+              return 0
+            fi
+          done
+          return 1
+        }
+
+        if ! toolchain_dir="$(find_toolchain_dir)"; then
+          # On a toolchain spec change, prune old toolchains and stale target
+          # artifacts immediately (compiled artifacts are invalidated anyway).
+          if [ -d "$RUSTUP_HOME/toolchains" ] && [ -n "$(ls -A "$RUSTUP_HOME/toolchains" 2>/dev/null)" ]; then
+            echo "Rust toolchain spec changed ($RUST_SPEC); removing old toolchains and stale target artifacts"
+            rm -rf "$RUSTUP_HOME/toolchains/"* "$CI_CACHE_DIR/src-mtimes.json"
+            find "$CARGO_TARGET_DIR" -mindepth 1 -maxdepth 1 ! -name CACHEDIR.TAG -exec rm -rf {} +
+          fi
+
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --no-modify-path --default-toolchain none
+            export PATH="$CARGO_HOME/bin:$PATH"
+          fi
+
+          install_args=()
+          if [ -n "$RUST_COMPONENTS" ]; then
+            IFS=',' read -ra comps <<< "$RUST_COMPONENTS"
+            for c in "${comps[@]}"; do
+              [ -n "$c" ] && install_args+=(--component "$c")
+            done
+          fi
+          if [ -n "$RUST_TARGETS" ]; then
+            IFS=',' read -ra targets <<< "$RUST_TARGETS"
+            for t in "${targets[@]}"; do
+              [ -n "$t" ] && install_args+=(--target "$t")
+            done
+          fi
+
+          rustup toolchain install "$RUST_VERSION" --profile "$RUST_PROFILE" ${install_args[@]+"${install_args[@]}"} --no-self-update
+          printf '%s' "$RUST_SPEC" > "$RUSTUP_HOME/.kit-toolchain-spec"
+          toolchain_dir="$(find_toolchain_dir)"
+        fi
+
+        # GitHub Actions prepends GITHUB_PATH entries in order, so the last line
+        # has highest precedence. Put $toolchain_dir/bin last so pinned binaries
+        # always take precedence over any rustup proxies in $CARGO_HOME/bin.
+        echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+        echo "$toolchain_dir/bin" >> "$GITHUB_PATH"
+
+        need_nextest=false
+        if [ "$INSTALL_NEXTEST" = "true" ]; then
+          if [ ! -x "$CARGO_HOME/bin/cargo-nextest" ] \
+            || ! "$CARGO_HOME/bin/cargo-nextest" --version | grep -qE "^cargo-nextest ${NEXTEST_VERSION}([[:space:]]|$)"; then
+            rm -f "$CARGO_HOME/bin/cargo-nextest"
+            need_nextest=true
+          fi
+        fi
+        echo "need_nextest=$need_nextest" >> "$GITHUB_OUTPUT"
+
+    - name: Install cargo-nextest (cache miss)
+      if: inputs.install-nextest == 'true' && steps.toolchain.outputs.need_nextest == 'true'
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-nextest@0.9.140
+
+    - name: Persist cargo-nextest onto sticky disk
+      if: inputs.install-nextest == 'true' && steps.toolchain.outputs.need_nextest == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        src="$(command -v cargo-nextest)"
+        if [ "$src" != "$CARGO_HOME/bin/cargo-nextest" ]; then
+          tmp="$CARGO_HOME/bin/.cargo-nextest.tmp.$$"
+          install -m 755 "$src" "$tmp"
+          mv -f "$tmp" "$CARGO_HOME/bin/cargo-nextest"
+        fi
+
+    - name: Ensure Linux build prerequisites
+      shell: bash
+      run: |
+        if ! (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null); then
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config
+        fi
+
+    - name: Restore content-addressed source mtimes
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 scripts/sync-ci-mtimes.py restore \
+          --target-dir "$CARGO_TARGET_DIR" \
+          "$CI_CACHE_DIR/src-mtimes.json"

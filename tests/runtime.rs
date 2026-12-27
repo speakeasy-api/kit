@@ -990,7 +990,7 @@ async fn compose_dispatches_hidden_shell_through_runlet() {
     let runtime = kit::Runtime::new(directory.path(), "gpt-5.4").unwrap();
     let outcome = execute_compose(
         &runtime,
-        r#"result = shell({ command: "printf hidden-ok" })
+        r#"result = shell({ command: `printf '%s' "hidden-ok"` })
 return { code: result.exit_code, ok: result.success, stdout: result.stdout, stderr: result.stderr }"#,
     )
     .await;
