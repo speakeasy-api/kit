@@ -2407,7 +2407,7 @@ fn build_summary_prompt(request: &SummaryRequest) -> Result<String, CompactionEr
             request,
             rendered_items,
             previous_section,
-            budget,
+            SummaryBudget::Limit(budget),
             "\n[intermediate history omitted for compaction prompt budget]\n",
         )
     }
@@ -2419,22 +2419,20 @@ fn smaller_summary_prompt(
     request: &SummaryRequest,
     budget: usize,
 ) -> Result<String, CompactionError> {
-    bounded_summary_prompt(
-        request,
-        budget,
-        "\n[intermediate history omitted after provider context rejection]\n",
-    )
+    bounded_summary_prompt(request, SummaryBudget::Limit(budget))
 }
 
-/// This projects only summary input, never the canonical tool-call history.
-/// User messages here are historical, including the last user in the prefix.
-/// System/context messages and the prior checkpoint remain irreducible. The
-/// strategy retains the current directive separately during forced recovery.
+enum SummaryBudget {
+    Limit(usize),
+    Stalled { current: usize },
+}
+
+/// Project only the summary input, never the canonical tool-call history.
 fn bounded_summary_prompt(
     request: &SummaryRequest,
-    budget: usize,
-    marker: &str,
+    budget: SummaryBudget,
 ) -> Result<String, CompactionError> {
+    let marker = "\n[intermediate history omitted after provider context rejection]\n";
     let mut rendered_items: Vec<(&Item, bool, String)> = Vec::with_capacity(request.items.len());
     for item in request
         .items
@@ -2457,7 +2455,7 @@ fn bounded_summary_prompt_from_rendered(
     request: &SummaryRequest,
     rendered_items: Vec<(&Item, bool, String)>,
     previous_section: String,
-    budget: usize,
+    budget: SummaryBudget,
     marker: &str,
 ) -> Result<String, CompactionError> {
     use std::borrow::Cow;
@@ -2476,6 +2474,15 @@ fn bounded_summary_prompt_from_rendered(
     let closing = "\n</conversation>";
     let fixed_len =
         protected.len() + framing.len() + closing.len() + previous_section.len() + marker.len() + 1;
+    // A stall is not a size rejection. If halving would erase protected
+    // context, halve only the space available for optional history instead.
+    let budget = match budget {
+        SummaryBudget::Limit(limit) => limit,
+        SummaryBudget::Stalled { current } if current / 2 <= fixed_len => {
+            fixed_len + current.saturating_sub(fixed_len) / 2
+        }
+        SummaryBudget::Stalled { current } => current / 2,
+    };
     let remaining_total = budget
         .checked_sub(fixed_len)
         .filter(|remaining| *remaining > 0)
@@ -2654,6 +2661,11 @@ fn recovery_attempt(reason: &CompactionReason) -> u32 {
     }
 }
 
+tokio::task_local! {
+    // StrategyCompactor does not pass LoopCtx through the backend interface.
+    static RECOVERY_DEADLINE: tokio::time::Instant;
+}
+
 #[async_trait]
 impl<M> CompactionBackend for KitCompactionBackend<M>
 where
@@ -2670,9 +2682,12 @@ where
             crate::request_budget::RequestBudget::current().compaction_seconds(),
         );
         let deadline = tokio::time::Instant::now() + budget;
+        let retry_deadline = RECOVERY_DEADLINE
+            .try_with(|outer| deadline.min(*outer))
+            .unwrap_or(deadline);
         let operation = tokio::time::timeout_at(
             deadline,
-            self.summarize_and_install(request, cancellation.as_ref(), deadline),
+            self.summarize_and_install(request, cancellation.as_ref(), retry_deadline),
         );
         let result = if let Some(cancel) = cancellation.as_ref() {
             use futures_util::future::{Either, select};
@@ -2740,16 +2755,13 @@ impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
             }
         }
         let recovery = recovery_attempt(&request.reason);
-        if recovery > 0 {
-            let budget = 8_000usize >> recovery.min(4);
-            instructions.push_str(&format!("\nKeep the checkpoint within {budget} bytes; preserve directives and unresolved work first."));
-        }
+        let mut target = (recovery > 0).then(|| 8_000usize >> recovery.min(4));
         let mut prompt = build_summary_prompt(&request)?;
         // One output retry shares the context recovery attempt cap and deadline.
-        // Only a context rejection warrants discarding more of the history.
+        // A stall fallback is only armed after a context rejection.
         let mut retries_left = 3;
         let mut retried_output = false;
-        let mut reduced = false;
+        let mut reductions = 0;
         let (reason, summary) = loop {
             // Each summary Agent creates a fresh cancellation checkpoint. Do
             // not let a new generation hide cancellation between attempts.
@@ -2757,7 +2769,15 @@ impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
                 return Err(CompactionError::Cancelled);
             }
             let proposed = prompt.clone();
-            let proposed_instructions = instructions.clone();
+            let mut proposed_instructions = instructions.clone();
+            if let Some(bytes) = target {
+                proposed_instructions.push_str(&format!("\nAim for {bytes} bytes. Required preservation takes precedence; prioritize directives and unresolved work."));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(CompactionError::Failed(
+                    "compaction recovery deadline exceeded".into(),
+                ));
+            }
             let run = async {
                 let mut builder = crate::request_budget::RequestBudget::current()
                     .agent()
@@ -2813,18 +2833,21 @@ impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
             // After a context rejection, reserve half the remaining time for
             // one smaller fallback. Keep polling the same request if protected
             // context cannot shrink. The outer deadline still covers all work.
-            let outcome = if reduced && retries_left == 2 {
+            let outcome = if reductions == 1 && retries_left > 0 {
                 tokio::pin!(run);
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 match tokio::time::timeout(remaining / 2, &mut run).await {
                     Ok(result) => result,
                     Err(_) => {
                         if tokio::time::Instant::now() < deadline
-                            && let Ok(smaller) = smaller_summary_prompt(&request, prompt.len() / 2)
+                            && let Ok(smaller) = bounded_summary_prompt(&request, SummaryBudget::Stalled { current: prompt.len() })
+                            // Do not abandon a live request for a marginal saving.
+                            && smaller.len() <= prompt.len() - prompt.len().div_ceil(10)
                         {
                             prompt = smaller;
                             retries_left -= 1;
-                            instructions.push_str("\nUse at most 2,000 bytes. Prioritize unresolved work and user directives.");
+                            reductions += 1;
+                            target = Some(target.unwrap_or(4_000) / 2);
                             continue;
                         }
                         run.await
@@ -2858,7 +2881,7 @@ impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
             };
             retries_left -= 1;
             if shrink_prompt {
-                reduced = true;
+                reductions += 1;
                 let smaller = smaller_summary_prompt(&request, prompt.len() / 2)?;
                 if smaller.len() >= prompt.len() {
                     return Err(CompactionError::Failed(
@@ -3227,9 +3250,10 @@ impl LoopMutator for AutomaticCompactor {
         ctx: LoopCtx<'_>,
     ) -> Result<(), LoopError> {
         if let Some(recovery) = ctx.recovery {
+            let deadline = tokio::time::Instant::from_std(recovery.deadline);
             tokio::time::timeout_at(
-                tokio::time::Instant::from_std(recovery.deadline),
-                self.mutate_inner(cursor, ctx),
+                deadline,
+                RECOVERY_DEADLINE.scope(deadline, self.mutate_inner(cursor, ctx)),
             )
             .await
             .map_err(|_| LoopError::ContextRecoveryDeadlineExceeded)?
@@ -3904,6 +3928,18 @@ mod tests {
                             "intermediate history omitted after provider context rejection",
                         )
                 });
+            if self.inner.invalid_output.is_some()
+                && !request
+                    .transcript
+                    .iter()
+                    .filter_map(|item| item_text(item))
+                    .any(|text| text.contains("shorter, complete checkpoint"))
+            {
+                let mut first = self.inner.clone();
+                first.accept_below = usize::MAX;
+                return agentkit_loop::ModelSession::begin_turn(&mut first, request, cancellation)
+                    .await;
+            }
             if self.stall_first || reduced {
                 self.inner
                     .requests
@@ -4002,24 +4038,36 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn protected_context_prevents_a_second_reduction_without_shortening_the_deadline() {
-        let (backend, requests) = stalled_backend(None);
+    async fn output_retry_preserves_first_reduced_fallback() {
+        let (mut backend, requests) = stalled_backend(None);
+        backend.adapter.inner.accept_below = 5_000;
+        backend.adapter.inner.invalid_output = Some((FinishReason::Completed, ""));
+        backend.adapter.inner.recover_on_retry = true;
+        backend
+            .summarize(recovery_summary_request(), None)
+            .await
+            .unwrap();
+        let sent = requests.try_iter().collect::<Vec<_>>();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[0], sent[1]);
+        assert_eq!(sent[2], "request in flight");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_summary_keeps_protected_context_when_halving_is_impossible() {
+        let (mut backend, requests) = stalled_backend(None);
         let mut request = recovery_summary_request();
+        let protected = "P".repeat(8_000);
         request
             .items
-            .insert(0, Item::text(ItemKind::System, "P".repeat(8_000)).into());
-        let started = tokio::time::Instant::now();
-        let result = backend.summarize(request, None).await;
-        assert!(
-            matches!(result, Err(CompactionError::Failed(message)) if message == "compaction recovery deadline exceeded")
-        );
-        assert_eq!(requests.try_iter().count(), 2);
-        assert_eq!(
-            started.elapsed(),
-            std::time::Duration::from_secs(
-                crate::request_budget::RequestBudget::current().compaction_seconds()
-            )
-        );
+            .insert(0, Item::text(ItemKind::System, protected.clone()).into());
+        backend.adapter.inner.accept_below = 11_000;
+        backend.summarize(request, None).await.unwrap();
+        let sent = requests.try_iter().collect::<Vec<_>>();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1], "request in flight");
+        assert!(sent[2].contains(&protected));
+        assert!(sent[2].len() > sent[0].len() / 4);
     }
 
     #[tokio::test(start_paused = true)]
@@ -4142,7 +4190,7 @@ mod tests {
                     crate::request_budget::RequestBudget::current().compaction_seconds()
                 )
         );
-        assert_eq!(summary_requests.try_iter().count(), 2);
+        assert_eq!(summary_requests.try_iter().count(), 3);
         let snapshot = driver.snapshot().transcript;
         assert_eq!(&snapshot[..history.len()], &history);
         assert_eq!(item_text(snapshot.last().unwrap()), Some("current request"));

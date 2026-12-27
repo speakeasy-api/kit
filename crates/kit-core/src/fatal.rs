@@ -408,8 +408,8 @@ fn classify(
         {
             Some((
                 "runtime",
-                "compaction_recovery_deadline",
-                "compaction recovery exceeded its request budget".into(),
+                "compaction_deadline",
+                "compaction exceeded its time budget".into(),
                 None,
             ))
         }
@@ -1415,15 +1415,15 @@ mod tests {
     }
 
     #[test]
-    fn compaction_recovery_deadline_has_a_payload_free_classification() {
+    fn compaction_deadline_has_a_payload_free_classification() {
         let failure = agentkit_compaction::CompactionError::Failed(
             "compaction recovery deadline exceeded".into(),
         );
         let (kind, code, message, diagnostics) =
             classify(&LoopError::Mutator(failure.to_string())).unwrap();
         assert_eq!(kind, "runtime");
-        assert_eq!(code, "compaction_recovery_deadline");
-        assert_eq!(message, "compaction recovery exceeded its request budget");
+        assert_eq!(code, "compaction_deadline");
+        assert_eq!(message, "compaction exceeded its time budget");
         assert!(diagnostics.is_none());
     }
 
