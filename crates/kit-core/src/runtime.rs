@@ -134,6 +134,7 @@ pub(crate) mod test_support {
         assert_eq!(selected.provider, runtime.provider);
         assert_eq!(selected.model, runtime.model);
         assert_eq!(selected.base_depth, 2);
+        assert!(selected.structured_completion());
         assert!(!selected.ask_user_enabled);
         assert!(selected.hooks.is_some());
         assert_eq!(
@@ -901,6 +902,7 @@ pub struct Runtime {
     ambient_openrouter_api_key: bool,
     telemetry: agentkit_loop::TelemetryConfig,
     base_depth: usize,
+    structured_completion: bool,
     subagents: Subagents,
     /// The explicitly selected session is consumed by the first ACP session.
     /// Later ACP sessions receive their own persisted ids.
@@ -1037,6 +1039,7 @@ impl Runtime {
                 .is_some_and(|value| !value.is_empty()),
             telemetry: Default::default(),
             base_depth: 0,
+            structured_completion: false,
             subagents,
             session: Mutex::new(SessionSelection::default()),
             hook_parent_event: Mutex::new(None),
@@ -1195,6 +1198,22 @@ impl Runtime {
             .map_err(|_| "could not configure runtime depth after it was shared".to_string())?;
         runtime.base_depth = depth;
         Ok(Arc::new(runtime))
+    }
+
+    /// Keep ACP prompts active through background tool completion and follow-up turns.
+    pub fn with_structured_completion(
+        runtime: Arc<Self>,
+        enabled: bool,
+    ) -> Result<Arc<Self>, String> {
+        let mut runtime = Arc::try_unwrap(runtime).map_err(|_| {
+            "could not configure structured completion after runtime was shared".to_string()
+        })?;
+        runtime.structured_completion = enabled;
+        Ok(Arc::new(runtime))
+    }
+
+    pub(crate) fn structured_completion(&self) -> bool {
+        self.base_depth > 0 || self.structured_completion
     }
 
     /// Configures workload inference before publishing the runtime.
@@ -1893,6 +1912,7 @@ impl Runtime {
             ambient_openrouter_api_key: self.ambient_openrouter_api_key,
             telemetry: self.telemetry,
             base_depth: self.base_depth,
+            structured_completion: self.structured_completion,
             subagents: Subagents::new(self.subagents.child_config().with_root(root.clone())),
             session: Mutex::new(SessionSelection::default()),
             hook_parent_event: Mutex::new(None),
@@ -3424,7 +3444,7 @@ impl Runtime {
             mcp,
             tasks,
             background_jobs,
-            structured_completion: self.base_depth > 0,
+            structured_completion: self.structured_completion(),
             adapter,
             canonical_transcript,
             session_incarnation,

@@ -7336,6 +7336,11 @@ mod tests {
         let keys = Arc::new(PromptAdmission::default());
         let root = tempfile::tempdir().unwrap();
         let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
+        assert!(!runtime.structured_completion());
+        let runtime = Runtime::with_structured_completion(runtime, true).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let runtime = runtime.for_workspace(workspace.path()).await.unwrap();
+        assert_eq!(runtime.base_depth(), 0);
         let mut skills = skill_catalog::SkillCatalogMonitor::new(&[]).unwrap();
 
         let mut preparation = PromptPreparation {
@@ -7345,7 +7350,7 @@ mod tests {
             skill_catalog: &mut skills,
             tasks: &tasks,
             background_jobs: &background_jobs,
-            structured_completion: true,
+            structured_completion: runtime.structured_completion(),
         };
         let (mut client_io, server) =
             prompt_delivery_server(&session_id, &pending, &keys, root.path()).await;
@@ -7388,7 +7393,9 @@ mod tests {
             TurnOptions {
                 allow_follow_up: false,
                 cancellation,
-                structured: Some((&tasks, &background_jobs)),
+                structured: preparation
+                    .structured_completion
+                    .then_some((&tasks, &background_jobs)),
                 delivery: Some(&mut preparation),
             },
             ExecutionOrigin::Prompt,
