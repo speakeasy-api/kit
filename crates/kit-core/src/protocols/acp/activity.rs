@@ -503,13 +503,16 @@ pub(super) async fn finalize(
     structured: Option<(
         &agentkit_task_manager::TaskManagerHandle,
         &crate::runtime::BackgroundJobs,
+        bool,
     )>,
     flush: impl std::future::Future<Output = Result<(), AcpRuntimeError>>,
     diagnostic: impl FnOnce(&AcpRuntimeError) -> Result<(), AcpRuntimeError>,
 ) -> Result<FinishReason, AcpRuntimeError> {
     let mut result = outcome.result;
-    if (result.is_err() || matches!(result, Ok(FinishReason::Cancelled)))
-        && let Some((tasks, jobs)) = structured
+    // Root sessions can recover from a model error when the detached result
+    // wakes them. Child sessions end with the failed prompt.
+    if let Some((tasks, jobs, root)) = structured
+        && (matches!(result, Ok(FinishReason::Cancelled)) || (!root && result.is_err()))
     {
         super::cancel_background_jobs(tasks, jobs).await;
         if let Err(error) = super::settle_background_jobs(tasks, jobs).await {
@@ -699,6 +702,27 @@ mod tests {
         assert!(activity.settle(None, None).is_err());
         assert!(!activity.state.is_poisoned());
         assert_eq!(transitions.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn structured_root_error_preserves_background_work() {
+        use agentkit_task_manager::TaskManager;
+        let manager = agentkit_task_manager::AsyncTaskManager::new();
+        let jobs = crate::runtime::BackgroundJobs::default();
+        jobs.register_foreground_for_test("job");
+        let tasks = manager.handle();
+        let result = finalize(
+            ExecutionOutcome::new(Err(AcpRuntimeError::Loop("provider failed".into())), false),
+            Some((&tasks, &jobs, true)),
+            async { Ok(()) },
+            |_| Ok(()),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(AcpRuntimeError::Loop(message)) if message == "provider failed")
+        );
+        assert!(!jobs.is_cancelled_for_test("job"));
+        jobs.finish_for_test("job");
     }
 
     #[tokio::test]

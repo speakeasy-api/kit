@@ -1025,6 +1025,12 @@ impl Command {
                     .action(clap::ArgAction::SetTrue)
                     .help("Expose ACP over HTTP/SSE and WebSocket at `/acp`"),
             );
+            let command = command.arg(
+                clap::Arg::new("structured_completion")
+                    .long("structured-completion")
+                    .action(clap::ArgAction::SetTrue)
+                    .help("Wait for background tools and follow-up turns before completing client ACP prompts"),
+            );
             let command = command
                 .arg(clap::Arg::new("http_health").long("http-health")
                     .action(clap::ArgAction::SetTrue).requires("remote_acp")
@@ -1397,6 +1403,7 @@ impl Command {
                 execution_modes: ExecutionModeArgs::from_matches(matches)?,
                 a2a: optional_arg(matches, "a2a")?,
                 remote_acp: required_arg(matches, "remote_acp")?,
+                structured_completion: required_arg(matches, "structured_completion")?,
                 http_health: required_arg(matches, "http_health")?,
                 http_allowed_origins: matches
                     .get_many::<String>("http_allowed_origin")
@@ -2020,6 +2027,7 @@ enum Command {
         a2a: Option<String>,
         /// Expose ACP over HTTP/SSE and WebSocket at `/acp`.
         remote_acp: bool,
+        structured_completion: bool,
         http_health: bool,
         http_allowed_origins: Vec<String>,
         /// Do not expose A2A on the HTTP listener.
@@ -2631,6 +2639,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             execution_modes,
             a2a,
             remote_acp,
+            structured_completion,
             http_health,
             http_allowed_origins,
             no_a2a,
@@ -2692,6 +2701,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 config.mode_defaults(),
                 execution_modes.overrides(),
             )?;
+            let runtime = kit::Runtime::with_structured_completion(runtime, structured_completion)?;
             let runtime = kit::Runtime::with_compaction(runtime, config.compaction)?;
             let runtime = kit::Runtime::with_titles(runtime, config.titles)?;
             let runtime = match config.skill_poll_interval_seconds {
@@ -3765,6 +3775,7 @@ mod tests {
             stdio_protocol_version,
             prefer_session_model,
             remote_acp,
+            structured_completion,
             no_a2a,
             no_stdio,
             resume,
@@ -3781,6 +3792,15 @@ mod tests {
             super::AcpProtocolVersion::V1
         ));
         assert!(!remote_acp && !no_a2a && !no_stdio && !resume && !force);
+        assert!(!structured_completion);
+        let structured = Cli::try_parse_from(["kit", "serve", "--structured-completion"]).unwrap();
+        assert!(matches!(
+            structured.command,
+            Command::Serve {
+                structured_completion: true,
+                ..
+            }
+        ));
         assert!(!prefer_session_model);
         assert!(!mcp.no_configured_mcp_config && !mcp.legacy_mcp_config);
         assert!(mcp.credentials.credential_store.is_none());

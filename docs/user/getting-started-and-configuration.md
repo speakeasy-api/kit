@@ -278,6 +278,8 @@ kit serve --remote-acp --no-a2a --no-stdio --http 0.0.0.0:8081 # daemon
 
 Without `--a2a` (or its `--http` alias), `serve` binds an available loopback port. Remote ACP v1 and v2 negotiate on the standard `/acp` endpoint; `/acp/v2` is an explicit v2-only alias. Both routes use the same HTTP listener, bearer-token policy, and HTTP/SSE or WebSocket transports. The `kit serve` stdio connection defaults to ACP v1; the hidden `--stdio-protocol-version 2` flag selects v2 for that connection only. Stdout remains reserved for ACP, so local stdio and remote ACP can run together. Add `--no-stdio` for a foreground daemon that does not depend on stdin; this option requires `--remote-acp`. SIGINT and, on Unix, SIGTERM interrupt active ACP sessions and allow about five seconds for cleanup before shutdown.
 
+By default, a root ACP session can report idle while a background tool is still running. If your client stops the server when a prompt finishes, use `kit serve --structured-completion`. For client-initiated ACP prompts, Kit waits for background tools and the follow-up turns that process their results before reporting successful completion. Autonomous turns, such as those started by MCP events, can still report idle with background work in progress.
+
 Add `--server-credential-file /private/token` to require the file's single bearer token for every request on the HTTP listener. A non-loopback daemon must not be exposed without authentication and suitable network controls. Use `kit acp` when the host needs only ACP on stdio and no HTTP listener. Select the wire version explicitly with `--protocol-version 1|2`; omitting it defaults to ACP v1:
 
 ```sh
