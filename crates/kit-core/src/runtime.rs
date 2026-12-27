@@ -1200,7 +1200,7 @@ impl Runtime {
         Ok(Arc::new(runtime))
     }
 
-    /// Keep ACP prompts active through background tool completion and follow-up turns.
+    /// Keep client-initiated ACP prompts active through background tools and follow-up turns.
     pub fn with_structured_completion(
         runtime: Arc<Self>,
         enabled: bool,

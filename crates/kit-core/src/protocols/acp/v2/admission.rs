@@ -23,6 +23,7 @@ pub(super) struct PromptAdmission {
     pending: Mutex<Vec<Candidate>>,
     admission: tokio::sync::Mutex<()>,
     withdrawal: Arc<Notify>,
+    steer: Notify,
 }
 
 #[derive(Clone, Copy)]
@@ -132,11 +133,24 @@ impl PromptAdmission {
             let _permit = self.admission.lock().await;
             self.register(&request).map_err(super::sdk_error)?
         };
+        let steer = request.delivery == Some(wire::PromptDelivery::Steer);
         let response = queue.enqueue(request, cancellation)?;
+        if steer {
+            self.steer.notify_one();
+        }
         Ok(PromptWait {
             response,
             candidate,
         })
+    }
+
+    // PendingPrompts::ready also stays ready for ordinary queued prompts.
+    // Only a steer can interrupt settlement. Recheck for withdrawn requests.
+    pub(super) async fn wait_for_steer(&self, handle: &AcpSessionHandle) {
+        let pending = handle.pending_prompts();
+        while !pending.has_steers() {
+            self.steer.notified().await;
+        }
     }
 
     fn needs_refresh(&self, delivery: Delivery) -> Result<bool, AcpRuntimeError> {

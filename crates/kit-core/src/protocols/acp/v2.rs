@@ -2665,6 +2665,7 @@ struct TurnContext<'a, T> {
 
 struct TurnOptions<'a, 'p> {
     allow_follow_up: bool,
+    background_continuation_owed: bool,
     cancellation: TurnCancellation,
     structured: Option<(&'a TaskManagerHandle, &'a BackgroundJobs)>,
     delivery: Option<&'a mut PromptPreparation<'p>>,
@@ -2699,10 +2700,11 @@ async fn prepare_prompt<S: ModelSession + Send + 'static>(
         .then_some((preparation.tasks, preparation.background_jobs));
     // Retain cancellation up to insertion: no claim crosses catalog acquisition,
     // a prior turn's background settlement, or any other await.
+    let mut background_continuation_owed = false;
     let prepare = async {
         activity.check_prompt_admission()?;
         if let Some((tasks, jobs)) = structured {
-            super::settle_background_jobs(tasks, jobs).await?;
+            background_continuation_owed = super::settle_background_jobs(tasks, jobs).await?;
         }
         Ok::<_, AcpRuntimeError>(())
     };
@@ -2778,7 +2780,8 @@ async fn prepare_prompt<S: ModelSession + Send + 'static>(
                         driver,
                         cursors,
                         TurnOptions {
-                            allow_follow_up: structured.is_none(),
+                            allow_follow_up: preparation.runtime.base_depth() == 0,
+                            background_continuation_owed,
                             cancellation,
                             structured,
                             delivery: Some(&mut preparation),
@@ -2981,7 +2984,7 @@ where
     S: ModelSession + Send + 'static,
 {
     let cancellation = &options.cancellation;
-    let mut background_continuation_owed = false;
+    let mut background_continuation_owed = options.background_continuation_owed;
     let mut progress = super::PromptSteps::default();
     let adapter = options.delivery.as_deref().and_then(|p| p.adapter);
     let mut following_up = false;
@@ -3000,6 +3003,9 @@ where
                 options
                     .delivery
                     .as_deref()
+                    // Structured turns settle below, where steers can interrupt
+                    // the wait even at a Persistent worker handoff.
+                    .filter(|_| options.structured.is_none())
                     .map(|p| (p.tasks, p.background_jobs)),
                 &mut progress,
             ),
@@ -3029,7 +3035,12 @@ where
                 }
                 continue;
             }
-            Ok(Some(step)) => Ok(step),
+            Ok(Some(step)) => {
+                // prompt_step restores the pending handoff on AwaitingInput.
+                // Any actual synthesis step supersedes that worker result.
+                progress.pending = None;
+                Ok(step)
+            }
             Err(error) => Err(error),
         };
         let (terminal, model_boundary) = match &step {
@@ -3077,41 +3088,50 @@ where
                 continue;
             }
         };
-        let background_requires_continuation = if let Some((tasks, jobs)) = options.structured {
-            match select(
-                std::pin::pin!(cancellation.cancelled()),
-                std::pin::pin!(super::settle_background_jobs(tasks, jobs)),
-            )
-            .await
-            {
-                Either::Left(((), _)) => return Ok(FinishReason::Cancelled),
-                Either::Right((settled, _)) => settled?,
+        let mut settlement = options.structured;
+        let steered = loop {
+            if cancellation.is_cancelled() {
+                return Ok(FinishReason::Cancelled);
             }
-        } else {
-            false
-        };
-        // A finished model stream is a safe boundary before the ACP turn's
-        // idle update, even when settled background work also needs a
-        // continuation. Cancelled/failed work never takes this path.
-        let steered = if model_boundary && let Some(preparation) = options.delivery.as_deref_mut() {
-            let outcome = match &step {
-                Ok(LoopStep::Finished(result)) if crate::modes::is_handoff(result) => {
-                    progress.assignment.next_input(result)
+            let delivery = options.delivery.as_deref_mut().filter(|_| model_boundary);
+            if let Some(preparation) = delivery {
+                let handoff = match &step {
+                    Ok(LoopStep::Finished(result)) if crate::modes::is_handoff(result) => {
+                        Some(result)
+                    }
+                    _ => None,
+                };
+                let outcome = handoff.and_then(|result| progress.assignment.next_input(result));
+                if insert_steers(context, preparation, driver, outcome, cancellation).await? {
+                    if handoff.is_some() {
+                        progress.assignment.restart_worker();
+                    }
+                    break true;
                 }
-                _ => None,
-            };
-            let inserted =
-                insert_steers(context, preparation, driver, outcome, cancellation).await?;
-            if inserted
-                && matches!(&step, Ok(LoopStep::Finished(result)) if crate::modes::is_handoff(result))
-            {
-                progress.assignment.restart_worker();
             }
-            inserted
-        } else {
-            false
+            let Some((tasks, jobs)) = settlement else {
+                break false;
+            };
+            let steer = async {
+                if model_boundary && let Some(preparation) = options.delivery.as_deref() {
+                    preparation.prompt_keys.wait_for_steer(context.handle).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Ok(FinishReason::Cancelled),
+                _ = steer => {
+                    // A partial settlement may already have consumed a terminal.
+                    background_continuation_owed = true;
+                }
+                settled = super::settle_background_jobs(tasks, jobs) => {
+                    background_continuation_owed |= settled?;
+                    settlement = None;
+                }
+            }
         };
-        background_continuation_owed |= background_requires_continuation;
         if steered {
             following_up = false;
             // The driver gives committed user input precedence and can defer
@@ -3120,6 +3140,12 @@ where
             continue;
         }
         if std::mem::take(&mut background_continuation_owed) {
+            if let Ok(LoopStep::Finished(result)) = step
+                && options.allow_follow_up
+                && crate::modes::is_handoff(&result)
+            {
+                progress.pending = Some(result);
+            }
             continue;
         }
         if let Ok(LoopStep::Finished(result)) = &step
@@ -3201,6 +3227,7 @@ async fn compact_for_switch<S: ModelSession + Send + 'static>(
         cursors,
         TurnOptions {
             allow_follow_up: false,
+            background_continuation_owed: false,
             cancellation: cancellation.clone(),
             structured: None,
             delivery: None,
@@ -3255,15 +3282,18 @@ async fn finish_active_turn<S: ModelSession + Send + 'static>(
         activity,
     } = context;
     let cancellation = options.cancellation.clone();
+    let root = options
+        .delivery
+        .as_deref()
+        .is_some_and(|p| p.runtime.base_depth() == 0);
     let structured = options.structured;
     let result = match published {
         Ok(()) => drive_prompt(&context, driver, options).await,
         Err(error) => Err(error),
     };
-    let outcome = super::activity::ExecutionOutcome::new(result, cancellation.is_cancelled());
     let result = super::activity::finalize(
-        outcome,
-        structured,
+        super::activity::ExecutionOutcome::new(result, cancellation.is_cancelled()),
+        structured.map(|(tasks, jobs)| (tasks, jobs, root)),
         async {
             let projected = activity.drain_tool_projection().await;
             let delivered = integration.flush_session_updates(session_id).await;
@@ -3295,6 +3325,7 @@ async fn drive_autonomous<S: ModelSession + Send + 'static>(
         cursors,
         TurnOptions {
             allow_follow_up: false,
+            background_continuation_owed: false,
             cancellation,
             structured: None,
             delivery: preparation.as_mut(),
@@ -6845,6 +6876,7 @@ mod tests {
             &mut SessionCursorTracker::default(),
             TurnOptions {
                 allow_follow_up: false,
+                background_continuation_owed: false,
                 cancellation: handle.cancellation_handle().checkpoint(),
                 structured: None,
                 delivery: None,
@@ -6943,6 +6975,7 @@ mod tests {
                         &mut SessionCursorTracker::default(),
                         TurnOptions {
                             allow_follow_up: false,
+                            background_continuation_owed: false,
                             cancellation,
                             structured: None,
                             delivery: None,
@@ -7300,7 +7333,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn structured_root_prompt_runs_persistent_follow_up() {
+        let integration = AcpIntegration::default();
+        let recording = RecordingSink::default();
+        let sink = ResponseReplacementSink::new(recording.clone());
+        let session_id = wire::SessionId::new("structured-persistent");
+        let activity = native_activity(session_id.clone(), sink.clone());
+        let handle = bind_test_session(&integration, &session_id, recording);
+        let pending = handle.pending_prompts();
+        let keys = Arc::new(PromptAdmission::default());
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Runtime::with_structured_completion(
+            Runtime::new(root.path(), "gpt-5.4").unwrap(),
+            true,
+        )
+        .unwrap();
+        let (client, server) =
+            prompt_delivery_server(&session_id, &pending, &keys, root.path()).await;
+        send_wire(
+            &client,
+            "session/prompt",
+            3,
+            json!({
+                "sessionId": session_id, "delivery": "queue",
+                "prompt": [{"type": "text", "text": "work"}],
+            }),
+        );
+        timeout(Duration::from_secs(5), pending.ready())
+            .await
+            .unwrap();
+        let (mut driver, turns) = test_driver(
+            TestOutcome::PersistentThenError { truncated: false },
+            "structured-persistent",
+        )
+        .await;
+        let tasks = AsyncTaskManager::new();
+        let result = prepare_prompt(
+            TurnContext {
+                session_id: &session_id,
+                integration: &integration,
+                handle: &handle,
+                sink: &sink,
+                activity: &activity,
+            },
+            PromptPreparation {
+                adapter: None,
+                prompt_keys: &keys,
+                runtime: &runtime,
+                skill_catalog: &mut skill_catalog::SkillCatalogMonitor::new(&[]).unwrap(),
+                tasks: &tasks.handle(),
+                background_jobs: &BackgroundJobs::default(),
+                structured_completion: runtime.structured_completion(),
+            },
+            &mut driver,
+            &mut SessionCursorTracker::default(),
+            handle.cancellation_handle().checkpoint(),
+        )
+        .await;
+        assert_eq!(turns.load(Ordering::Relaxed), 2);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Persistent follow-up failed")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn structured_prompt_waits_for_background_synthesis_and_consumes_completion() {
+        structured_background_prompt(false).await;
+    }
+
+    #[tokio::test]
+    async fn structured_prompt_synthesizes_results_settled_before_admission() {
+        structured_background_prompt(true).await;
+    }
+
+    async fn structured_background_prompt(prior_turn: bool) {
         let turns = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(AtomicBool::new(false));
         let release = Arc::new(Notify::new());
@@ -7343,7 +7453,7 @@ mod tests {
         assert_eq!(runtime.base_depth(), 0);
         let mut skills = skill_catalog::SkillCatalogMonitor::new(&[]).unwrap();
 
-        let mut preparation = PromptPreparation {
+        let preparation = PromptPreparation {
             adapter: None,
             prompt_keys: &keys,
             runtime: &runtime,
@@ -7374,32 +7484,59 @@ mod tests {
             .start(SessionConfig::new(SessionId::new("v2-structured-loop")).without_cache())
             .await
             .unwrap();
-        driver
-            .submit_input(vec![Item::text(ItemKind::User, "start background")])
-            .unwrap();
-
         let cancellation = handle.cancellation_handle().checkpoint();
         let mut cursors = SessionCursorTracker::default();
-        let prompt = run_active_turn(
-            TurnContext {
-                session_id: &session_id,
-                integration: &integration,
-                handle: &handle,
-                sink: &sink,
-                activity: &activity,
-            },
-            &mut driver,
-            &mut cursors,
-            TurnOptions {
-                allow_follow_up: false,
-                cancellation,
-                structured: preparation
-                    .structured_completion
-                    .then_some((&tasks, &background_jobs)),
-                delivery: Some(&mut preparation),
-            },
-            ExecutionOrigin::Prompt,
+        let context = || TurnContext {
+            session_id: &session_id,
+            integration: &integration,
+            handle: &handle,
+            sink: &sink,
+            activity: &activity,
+        };
+        let input = if prior_turn {
+            "new input"
+        } else {
+            "start background"
+        };
+        send_wire(
+            &client_io,
+            "session/prompt",
+            3,
+            json!({
+                "sessionId": session_id, "delivery": "queue",
+                "prompt": [{"type": "text", "text": input}],
+            }),
         );
+        timeout(Duration::from_secs(5), pending.ready())
+            .await
+            .unwrap();
+        let prompt = async {
+            if prior_turn {
+                // An autonomous pass can leave detached work behind. The next
+                // prompt must process it even if admission consumes its terminal.
+                driver
+                    .submit_input(vec![Item::text(ItemKind::User, "start background")])
+                    .unwrap();
+                drive_autonomous(
+                    context(),
+                    &AtomicBool::new(false),
+                    &mut driver,
+                    &mut cursors,
+                    None,
+                    cancellation.clone(),
+                )
+                .await?;
+                recording.updates.lock().unwrap().clear();
+            }
+            prepare_prompt(
+                context(),
+                preparation,
+                &mut driver,
+                &mut cursors,
+                cancellation,
+            )
+            .await
+        };
         tokio::pin!(prompt);
 
         timeout(Duration::from_secs(1), async {
@@ -7429,6 +7566,25 @@ mod tests {
                 .is_err()
         );
 
+        if prior_turn {
+            background_jobs.finish_for_test("background-call");
+            release.notify_one();
+            timeout(Duration::from_secs(5), &mut prompt)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                turns.load(Ordering::SeqCst),
+                4,
+                "new input and synthesis must each drive a turn"
+            );
+            assert_running_then_idle(
+                &recording.updates.lock().unwrap(),
+                wire::StopReason::EndTurn,
+            );
+            server.abort();
+            return;
+        }
         assert_eq!(
             recording
                 .updates
@@ -7446,10 +7602,12 @@ mod tests {
                 .is_err(),
             "structured v2 prompt crossed the terminal publication handoff early"
         );
+        let admitted = receive_wire(&mut client_io, "initial prompt").await;
+        assert!(admitted["result"]["messageId"].is_string());
         send_wire(
             &client_io,
             "session/prompt",
-            3,
+            4,
             json!({
                 "sessionId": session_id, "delivery": "steer",
                 "prompt": [{"type": "text", "text": "/review before synthesis"}],
@@ -7474,6 +7632,21 @@ mod tests {
             );
         }
         assert!(pending.has_steers());
+        let steer = tokio::select! {
+            result = &mut prompt => panic!("prompt ended before background release: {result:?}"),
+            steer = receive_wire(&mut client_io, "steer insertion") => steer,
+        };
+        assert!(steer["result"]["messageId"].is_string());
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut prompt => panic!("prompt ended before background release: {result:?}"),
+                _ = async {
+                    while turns.load(Ordering::SeqCst) < 3 {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+        }).await.expect("steer did not drive a turn during settlement");
         release.notify_one();
         timeout(Duration::from_secs(1), &mut prompt)
             .await
@@ -7498,7 +7671,6 @@ mod tests {
             )),
             "background completion must update its tool card"
         );
-        let steer = receive_wire(&mut client_io, "steer insertion").await;
         let steer_id = steer["result"]["messageId"]
             .as_str()
             .expect("steer must insert before idle");
@@ -7520,7 +7692,10 @@ mod tests {
             })
             .unwrap();
         assert!(user < synthesis, "terminal steer must precede synthesis");
-        assert!(turns.load(Ordering::SeqCst) >= 3);
+        assert!(
+            turns.load(Ordering::SeqCst) >= 4,
+            "steer and detached result must each drive a turn"
+        );
         server.abort();
         assert!(
             timeout(Duration::from_millis(20), tasks.next_event())
@@ -7563,6 +7738,7 @@ mod tests {
             driver,
             TurnOptions {
                 allow_follow_up: false,
+                background_continuation_owed: false,
                 cancellation,
                 structured: None,
                 delivery: None,
@@ -7834,6 +8010,7 @@ mod tests {
                 &mut SessionCursorTracker::default(),
                 TurnOptions {
                     allow_follow_up: true,
+                    background_continuation_owed: false,
                     cancellation: handle.cancellation_handle().checkpoint(),
                     structured: None,
                     delivery: None,
@@ -7888,6 +8065,7 @@ mod tests {
             &mut driver,
             TurnOptions {
                 allow_follow_up: true,
+                background_continuation_owed: false,
                 cancellation: handle.cancellation_handle().checkpoint(),
                 structured: None,
                 delivery: Some(&mut PromptPreparation {

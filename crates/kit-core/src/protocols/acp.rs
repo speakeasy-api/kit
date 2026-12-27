@@ -2514,11 +2514,11 @@ impl Server {
                 )
             })
             .ok_or_else(|| AcpRuntimeError::SessionNotFound(notification.session_id.to_string()))?;
+        self.integration
+            .interrupt_session(&notification.session_id)?;
         if structured_completion {
             cancel_background_jobs(&tasks, &background_jobs).await;
         }
-        self.integration
-            .interrupt_session(&notification.session_id)?;
         sender
             .send(Command::Cancel)
             .await
@@ -3511,13 +3511,28 @@ async fn drive_runtime_prompt<S: ModelSession>(
     adapter: Option<&SelectableAdapter>,
     activity: &activity::SessionActivity,
 ) -> Result<FinishReason, AcpRuntimeError> {
-    if structured_completion {
-        let _ = settle_background_jobs(tasks, background_jobs).await?;
-    }
+    let cancellation = integration.cancellation_handle(session_id)?.checkpoint();
+    let structured = if structured_completion {
+        let pending = settle_background_jobs(tasks, background_jobs).await?;
+        if cancellation.is_cancelled() {
+            return Ok(FinishReason::Cancelled);
+        }
+        Some(StructuredPrompt {
+            tasks,
+            jobs: background_jobs,
+            root: runtime.base_depth() == 0,
+            pending,
+        })
+    } else {
+        None
+    };
     let mut items = integration.input_port().prompt_to_items(&request)?;
     let current = skill_catalog::prepare_items(runtime, &mut items)
         .await
         .map_err(AcpRuntimeError::Loop)?;
+    if cancellation.is_cancelled() {
+        return Ok(FinishReason::Cancelled);
+    }
     background_jobs.begin_turn();
     skill_catalog
         .submit_current(&current, items, |items| driver.submit_input(items))
@@ -3530,13 +3545,14 @@ async fn drive_runtime_prompt<S: ModelSession>(
             }
         })?;
     drop(current);
-    drive_finalized(
+    drive_finalized_with_cancellation(
         session_id,
         integration,
         driver,
         Some((output, tasks, background_jobs, adapter)),
-        structured_completion.then_some((tasks, background_jobs)),
+        structured,
         activity,
+        cancellation,
     )
     .await
 }
@@ -3558,6 +3574,22 @@ async fn drive_unsolicited<S: ModelSession>(
         .map(|_| ())
 }
 
+#[derive(Clone, Copy)]
+struct StructuredPrompt<'a> {
+    tasks: &'a TaskManagerHandle,
+    jobs: &'a BackgroundJobs,
+    root: bool,
+    // Fresh user input can defer a result already collected during preparation.
+    pending: bool,
+}
+
+impl StructuredPrompt<'_> {
+    async fn needs_continuation(&mut self) -> Result<bool, AcpRuntimeError> {
+        let settled = settle_background_jobs(self.tasks, self.jobs).await?;
+        Ok(std::mem::take(&mut self.pending) || settled)
+    }
+}
+
 type PromptDrive<'a> = (
     &'a PromptOutput,
     &'a TaskManagerHandle,
@@ -3570,7 +3602,7 @@ async fn drive_finalized<S: ModelSession>(
     integration: &AcpIntegration,
     driver: &mut LoopDriver<S>,
     prompt: Option<PromptDrive<'_>>,
-    structured: Option<(&TaskManagerHandle, &BackgroundJobs)>,
+    structured: Option<StructuredPrompt<'_>>,
     activity: &activity::SessionActivity,
 ) -> Result<FinishReason, AcpRuntimeError> {
     let cancellation = integration.cancellation_handle(session_id)?.checkpoint();
@@ -3591,7 +3623,7 @@ async fn drive_finalized_with_cancellation<S: ModelSession>(
     integration: &AcpIntegration,
     driver: &mut LoopDriver<S>,
     prompt: Option<PromptDrive<'_>>,
-    structured: Option<(&TaskManagerHandle, &BackgroundJobs)>,
+    structured: Option<StructuredPrompt<'_>>,
     activity: &activity::SessionActivity,
     cancellation: agentkit_core::TurnCancellation,
 ) -> Result<FinishReason, AcpRuntimeError> {
@@ -3606,7 +3638,7 @@ async fn drive_finalized_with_cancellation<S: ModelSession>(
     .await;
     activity::finalize(
         activity::ExecutionOutcome::new(result, cancellation.is_cancelled()),
-        structured,
+        structured.map(|s| (s.tasks, s.jobs, s.root)),
         async {
             let projected = activity.drain_tool_projection().await;
             let delivered = integration.flush_session_updates(session_id).await;
@@ -3741,10 +3773,11 @@ async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
     integration: &AcpIntegration,
     driver: &mut LoopDriver<S>,
     prompt: Option<PromptDrive<'_>>,
-    structured: Option<(&TaskManagerHandle, &BackgroundJobs)>,
+    structured: Option<StructuredPrompt<'_>>,
     cancellation: agentkit_core::TurnCancellation,
 ) -> Result<FinishReason, AcpRuntimeError> {
-    let follow_up = prompt.filter(|_| structured.is_none());
+    let follow_up = prompt.filter(|_| structured.is_none_or(|s| s.root));
+    let mut structured = structured;
     let follow_up_output = follow_up.map(|(output, ..)| output);
     let adapter = follow_up.and_then(|(_, _, _, adapter)| adapter);
     let mut progress = PromptSteps::default();
@@ -3801,8 +3834,8 @@ async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
                     )
                     .await;
                 }
-                if let Some((tasks, background_jobs)) = structured
-                    && settle_background_jobs(tasks, background_jobs).await?
+                if let Some(state) = &mut structured
+                    && state.needs_continuation().await?
                 {
                     continue;
                 }
@@ -3862,9 +3895,8 @@ async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
                 return Ok(result.finish_reason);
             }
             LoopStep::Interrupt(LoopInterrupt::AwaitingInput(_)) => {
-                if prompt.is_some()
-                    && let Some((tasks, background_jobs)) = structured
-                    && settle_background_jobs(tasks, background_jobs).await?
+                if let Some(state) = &mut structured
+                    && state.needs_continuation().await?
                 {
                     continue;
                 }
@@ -8026,6 +8058,15 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn depth_zero_cancel_leaves_detached_background_running() {
+        root_cancel(false).await;
+    }
+
+    #[tokio::test]
+    async fn structured_cancel_interrupts_before_waiting_for_background_cleanup() {
+        root_cancel(true).await;
+    }
+
+    async fn root_cancel(structured: bool) {
         let (jobs, tasks) = start_non_cooperative_background("root-call").await;
         let root = tempfile::tempdir().unwrap();
         let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
@@ -8054,20 +8095,31 @@ pub(super) mod tests {
                 commands,
                 persistence: mpsc::channel(1).0,
                 background_jobs: jobs.clone(),
-                structured_completion: false,
+                structured_completion: structured,
                 tasks: tasks.clone(),
             },
         );
 
-        server
-            .cancel(CancelNotification::new(session_id))
-            .await
-            .unwrap();
+        let checkpoint = server
+            .integration
+            .cancellation_handle(&session_id)
+            .unwrap()
+            .checkpoint();
+        let mut cancel = std::pin::pin!(server.cancel(CancelNotification::new(session_id)));
+        if structured {
+            assert!(futures_util::poll!(&mut cancel).is_pending());
+            assert!(
+                checkpoint.is_cancelled(),
+                "interruption must precede cleanup"
+            );
+        }
+        cancel.await.unwrap();
         assert!(matches!(received.recv().await, Some(Command::Cancel)));
-        assert!(!jobs.is_cancelled_for_test("root-call"));
-        assert!(!tasks.list_running().await.is_empty());
-
-        cancel_background_jobs(&tasks, &jobs).await;
+        if !structured {
+            assert!(!jobs.is_cancelled_for_test("root-call"));
+            assert!(!tasks.list_running().await.is_empty());
+            cancel_background_jobs(&tasks, &jobs).await;
+        }
         timeout(
             Duration::from_secs(1),
             settle_background_jobs(&tasks, &jobs),
@@ -8504,8 +8556,145 @@ pub(super) mod tests {
         }
     }
 
+    #[derive(Clone)]
+    struct TruncatedWorker;
+
+    impl ModelAdapter for TruncatedWorker {
+        type Session = Self;
+
+        async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
+            Ok(self.clone())
+        }
+    }
+
+    impl ModelSession for TruncatedWorker {
+        type Turn = ScriptTurn;
+
+        async fn begin_turn(
+            &mut self,
+            request: TurnRequest,
+            _: Option<&TurnCancellation>,
+        ) -> Result<ScriptTurn, LoopError> {
+            let resumed = request
+                .transcript
+                .last()
+                .is_some_and(|item| crate::modes::is_marker(item));
+            assert_eq!(crate::compaction::pursuit::eligible(), !resumed);
+            let mut event = ModelTurnEvent::Finished(Box::new(ModelTurnResult {
+                model: None,
+                response_id: None,
+                finish_reason: if resumed {
+                    FinishReason::Completed
+                } else {
+                    FinishReason::MaxTokens
+                },
+                output_items: vec![Item::text(ItemKind::Assistant, "work").into()],
+                usage: None,
+                metadata: MetadataMap::new(),
+            }));
+            if !resumed {
+                crate::ExecutionModes {
+                    persistent: true,
+                    ..Default::default()
+                }
+                .follow_up()
+                .stamp_event(&mut event);
+            }
+            Ok(ScriptTurn {
+                events: VecDeque::from([event]),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn structured_root_resumes_truncated_worker_and_honors_preparation_cancel() {
+        let id = agentkit_acp::SessionId::new("structured-worker");
+        let loop_id = AgentkitSessionId::new("structured-worker");
+        let integration = AcpIntegration::builder()
+            .name("structured-worker")
+            .approval_resolver(AutoDenyResolver)
+            .build()
+            .unwrap();
+        let (client, mut messages) = AcpClientHandle::channel();
+        let output = PromptOutput::new(client.clone());
+        integration
+            .bind_session(AcpSessionBinding::new(id.clone(), loop_id.clone(), client))
+            .unwrap();
+        let drain = tokio::spawn(async move {
+            while let Some(message) = messages.recv().await {
+                if let AcpClientMessage::Flush { response } = message {
+                    let _ = response.send(());
+                }
+            }
+        });
+        let mut driver = Agent::builder()
+            .model(TruncatedWorker)
+            .build()
+            .unwrap()
+            .start(SessionConfig::new(loop_id).without_cache())
+            .await
+            .unwrap();
+        let manager = AsyncTaskManager::new();
+        let tasks = manager.handle();
+        let jobs = BackgroundJobs::default();
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
+        let mut skills = skill_catalog::SkillCatalogMonitor::new(&[]).unwrap();
+        let activity = legacy_activity(id.clone(), |_| Ok(()));
+        for cancel in [true, false] {
+            let request = PromptRequest::new(
+                id.clone(),
+                vec![agentkit_acp::ContentBlock::Text(
+                    agentkit_acp::TextContent::new("work"),
+                )],
+            );
+            let mut prompt = std::pin::pin!(drive_runtime_prompt(
+                &id,
+                &runtime,
+                &integration,
+                &mut skills,
+                &mut driver,
+                request,
+                &tasks,
+                &jobs,
+                true,
+                &output,
+                None,
+                &activity
+            ));
+            if cancel {
+                jobs.register_foreground_for_test("prior");
+                assert!(futures_util::poll!(&mut prompt).is_pending());
+                integration.interrupt_session(&id).unwrap();
+                jobs.finish_for_test("prior");
+            }
+            let reason = timeout(Duration::from_secs(2), prompt)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                reason,
+                if cancel {
+                    FinishReason::Cancelled
+                } else {
+                    FinishReason::Completed
+                }
+            );
+        }
+        drain.abort();
+    }
+
     #[tokio::test]
     async fn structured_prompt_waits_for_background_completion_and_synthesis() {
+        structured_background_prompt(false).await;
+    }
+
+    #[tokio::test]
+    async fn structured_prompt_synthesizes_results_settled_during_preparation() {
+        structured_background_prompt(true).await;
+    }
+
+    async fn structured_background_prompt(prior_turn: bool) {
         let turns = Arc::new(AtomicUsize::new(0));
         let user_items_seen = Arc::new(AtomicUsize::new(0));
         let notification_items_seen = Arc::new(AtomicUsize::new(0));
@@ -8577,20 +8766,49 @@ pub(super) mod tests {
         let root = tempfile::tempdir().unwrap();
         let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
         let activity = legacy_activity(acp_session_id.clone(), |_| Ok(()));
-        let prompt = drive_runtime_prompt(
-            &acp_session_id,
-            &runtime,
-            &integration,
-            &mut skill_catalog,
-            &mut driver,
-            request,
-            &tasks,
-            &background_jobs,
-            true,
-            &output,
-            None,
-            &activity,
-        );
+        let prompt = async {
+            let request = if prior_turn {
+                // Like an autonomous turn, the first pass leaves detached work running.
+                drive_runtime_prompt(
+                    &acp_session_id,
+                    &runtime,
+                    &integration,
+                    &mut skill_catalog,
+                    &mut driver,
+                    request,
+                    &tasks,
+                    &background_jobs,
+                    false,
+                    &output,
+                    None,
+                    &activity,
+                )
+                .await?;
+                PromptRequest::new(
+                    acp_session_id.clone(),
+                    vec![agentkit_acp::ContentBlock::Text(
+                        agentkit_acp::TextContent::new("another question"),
+                    )],
+                )
+            } else {
+                request
+            };
+            drive_runtime_prompt(
+                &acp_session_id,
+                &runtime,
+                &integration,
+                &mut skill_catalog,
+                &mut driver,
+                request,
+                &tasks,
+                &background_jobs,
+                true,
+                &output,
+                None,
+                &activity,
+            )
+            .await
+        };
         tokio::pin!(prompt);
 
         timeout(Duration::from_secs(1), async {
@@ -8638,7 +8856,7 @@ pub(super) mod tests {
             agentkit_acp::finish_reason_to_stop_reason(&response).unwrap(),
             StopReason::EndTurn
         );
-        assert_eq!(turns.load(Ordering::SeqCst), 3);
+        assert_eq!(turns.load(Ordering::SeqCst), if prior_turn { 4 } else { 3 });
         drain.abort();
     }
 

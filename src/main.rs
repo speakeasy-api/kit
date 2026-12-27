@@ -1029,7 +1029,7 @@ impl Command {
                 clap::Arg::new("structured_completion")
                     .long("structured-completion")
                     .action(clap::ArgAction::SetTrue)
-                    .help("Wait for background tools and their follow-up turns before reporting ACP idle"),
+                    .help("Wait for background tools and follow-up turns before completing client ACP prompts"),
             );
             let command = command
                 .arg(clap::Arg::new("http_health").long("http-health")
