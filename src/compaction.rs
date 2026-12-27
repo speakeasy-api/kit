@@ -1527,6 +1527,10 @@ fn build_summary_prompt(request: &SummaryRequest) -> Result<String, CompactionEr
     }
 }
 
+fn recovery_timeout() -> CompactionError {
+    CompactionError::Failed("compaction recovery deadline exceeded".into())
+}
+
 /// Only called after a typed provider rejection. The initial proposal already
 /// observes the configured budget; recovery reduces it further.
 fn smaller_summary_prompt(
@@ -1790,7 +1794,7 @@ where
         let mut prompt = build_summary_prompt(&request)?;
         // One original proposal, then at most three geometrically smaller
         // requests. The enclosing recovery pass supplies its absolute deadline.
-        let mut deadline = None;
+        let mut deadline: Option<tokio::time::Instant> = None;
         let mut attempt = 0;
         let summary = loop {
             // Each summary Agent creates a fresh cancellation checkpoint. Do
@@ -1802,11 +1806,12 @@ where
                 return Err(CompactionError::Cancelled);
             }
             let proposed = prompt.clone();
+            let proposed_instructions = instructions.clone();
             let run = async {
                 let mut builder = Agent::builder()
                     .model(self.adapter.clone())
                     .input(vec![
-                        Item::text(ItemKind::System, instructions.clone()),
+                        Item::text(ItemKind::System, proposed_instructions),
                         Item::text(ItemKind::User, proposed),
                     ])
                     .telemetry(self.telemetry);
@@ -1844,9 +1849,35 @@ where
                 }
             };
             let outcome = if let Some(deadline) = deadline {
-                tokio::time::timeout_at(deadline, run).await.map_err(|_| {
-                    CompactionError::Failed("compaction recovery deadline exceeded".into())
-                })?
+                // Reserve half the first retry's time for a shorter checkpoint.
+                // If protected context cannot shrink, keep the same request alive.
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(recovery_timeout());
+                }
+                let cutoff = if attempt == 1 {
+                    now + (deadline - now) / 2
+                } else {
+                    deadline
+                };
+                tokio::pin!(run);
+                match tokio::time::timeout_at(cutoff, &mut run).await {
+                    Ok(result) => result,
+                    Err(_) if tokio::time::Instant::now() >= deadline => {
+                        return Err(recovery_timeout());
+                    }
+                    Err(_) => {
+                        if let Ok(smaller) = smaller_summary_prompt(&request, prompt.len() / 2) {
+                            prompt = smaller;
+                            attempt += 1;
+                            instructions.push_str("\nUse at most 2,000 bytes. Prioritize unresolved work and user directives.");
+                            continue;
+                        }
+                        tokio::time::timeout_at(deadline, run)
+                            .await
+                            .map_err(|_| recovery_timeout())?
+                    }
+                }
             } else {
                 run.await
             };
@@ -1882,9 +1913,7 @@ where
         let result = if let Some(deadline) = deadline {
             tokio::time::timeout_at(deadline, installed)
                 .await
-                .map_err(|_| {
-                    CompactionError::Failed("compaction recovery deadline exceeded".into())
-                })?
+                .map_err(|_| recovery_timeout())?
         } else {
             installed.await
         };
@@ -2697,7 +2726,9 @@ mod tests {
             cancellation: Option<agentkit_core::TurnCancellation>,
         ) -> Result<SummaryTurn, LoopError> {
             let reduced = request.transcript.iter().filter_map(item_text).any(|text| {
-                text.contains("intermediate history omitted after provider context rejection")
+                text.len() > self.inner.accept_below
+                    && text
+                        .contains("intermediate history omitted after provider context rejection")
             });
             if reduced {
                 self.inner
@@ -2739,6 +2770,46 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn stalled_reduced_summary_recovers_with_a_smaller_checkpoint() {
+        let (mut backend, requests) = stalled_backend(None);
+        backend.adapter.inner.accept_below = 5_000;
+        let result = backend
+            .summarize(recovery_summary_request(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            item_text(&result.items[0]).map(unwrap_compaction_summary),
+            Some("checkpoint")
+        );
+        let sent = requests.try_iter().collect::<Vec<_>>();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1], "reduced request in flight");
+        assert!(sent[2].len() <= sent[0].len() / 4);
+        assert!(sent[2].contains("latest historical request"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn protected_context_prevents_a_second_reduction_without_shortening_the_deadline() {
+        let (backend, requests) = stalled_backend(None);
+        let mut request = recovery_summary_request();
+        request
+            .items
+            .insert(0, Item::text(ItemKind::System, "P".repeat(8_000)));
+        let started = tokio::time::Instant::now();
+        let result = backend.summarize(request, None).await;
+        assert!(
+            matches!(result, Err(CompactionError::Failed(message)) if message == "compaction recovery deadline exceeded")
+        );
+        assert_eq!(requests.try_iter().count(), 2);
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::from_secs(
+                crate::request_budget::RequestBudget::current().seconds()
+            )
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn summary_retry_exhausts_one_shared_deadline_without_installing() {
         use crate::ahp::test_support::{hooks, intercept};
         let (mut backend, requests) = stalled_backend(None);
@@ -2747,10 +2818,17 @@ mod tests {
             "context.compact.after",
         ])]);
         backend.hooks = Some(hooks);
+        let started = tokio::time::Instant::now();
         let result = backend.summarize(recovery_summary_request(), None).await;
         assert!(matches!(result, Err(CompactionError::Failed(message))
             if message == "compaction recovery deadline exceeded"));
-        assert_eq!(requests.try_iter().count(), 2);
+        assert_eq!(requests.try_iter().count(), 3);
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::from_secs(
+                crate::request_budget::RequestBudget::current().seconds()
+            )
+        );
         assert_eq!(hook_backend.events("context.compact.before").len(), 1);
         assert!(hook_backend.events("context.compact.after").is_empty());
     }
