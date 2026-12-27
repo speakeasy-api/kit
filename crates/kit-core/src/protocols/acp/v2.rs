@@ -3119,14 +3119,16 @@ where
                     std::future::pending::<()>().await;
                 }
             };
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Ok(FinishReason::Cancelled),
-                _ = steer => {
+            let steer = std::pin::pin!(steer);
+            let settle = std::pin::pin!(super::settle_background_jobs(tasks, jobs));
+            let cancelled = std::pin::pin!(cancellation.cancelled());
+            match select(cancelled, select(steer, settle)).await {
+                Either::Left(_) => return Ok(FinishReason::Cancelled),
+                Either::Right((Either::Left(_), _)) => {
                     // A partial settlement may already have consumed a terminal.
                     background_continuation_owed = true;
                 }
-                settled = super::settle_background_jobs(tasks, jobs) => {
+                Either::Right((Either::Right((settled, _)), _)) => {
                     background_continuation_owed |= settled?;
                     settlement = None;
                 }
