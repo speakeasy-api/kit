@@ -1,6 +1,6 @@
 //! Instance-scoped inference authentication without ambient credential fallback.
 use agentkit_http::{Authentication, AuthenticationAttempt, AuthenticationProvider, HttpError};
-use agentkit_loop::LoopError;
+use agentkit_loop::{LoopError, ProviderFailureReason, ProviderRetryEvent, RetryObserver};
 use async_trait::async_trait;
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::Arc};
@@ -456,6 +456,29 @@ pub(super) struct RequestState {
 }
 tokio::task_local! {
     static REQUEST: std::cell::RefCell<RequestState>;
+}
+
+/// Completions returns only text when the retry budget runs out, and that text is
+/// redacted. Its terminal event keeps the last HTTP status and error code.
+pub(super) fn keep_exhausted_budget(
+    observer: Option<Arc<dyn RetryObserver>>,
+) -> Arc<dyn RetryObserver> {
+    Arc::new(move |event: ProviderRetryEvent| {
+        if let ProviderRetryEvent::Stopped(failure) = &event
+            && failure.reason == ProviderFailureReason::RetryBudget
+        {
+            // Events are delivered inside the request that `run` scopes.
+            let _ = REQUEST.try_with(|state| {
+                state
+                    .borrow_mut()
+                    .failure
+                    .get_or_insert_with(|| LoopError::ProviderFailure(Box::new(*failure)));
+            });
+        }
+        if let Some(observer) = &observer {
+            observer.on_retry_event(event);
+        }
+    })
 }
 
 impl RequestState {

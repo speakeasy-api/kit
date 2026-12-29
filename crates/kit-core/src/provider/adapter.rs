@@ -2497,12 +2497,14 @@ impl KitAdapter {
                 let inner = CompletionsAdapter::with_client(provider, adapter.client.clone())
                     .with_resilience(purpose.resilience(RequestBudget::current().resilience()));
                 inner.start_session(config).await.map(|inner| {
-                    KitSession::Speakeasy(SpeakeasyKitSession {
+                    let mut session = KitSession::Speakeasy(SpeakeasyKitSession {
                         inner,
                         context_window: None,
                         federation: adapter.provider.federation,
                         system_prompt_cache: SystemPromptProjectionCache::default(),
-                    })
+                    });
+                    session.set_retry_observer(None);
+                    session
                 })
             }
         }
@@ -2833,7 +2835,14 @@ impl ModelSession for KitSession {
         match self {
             Self::OpenAiSubscription(session) => session.set_retry_observer(observer),
             Self::OpenRouter(session) => session.inner.set_retry_observer(observer),
-            Self::Speakeasy(session) => session.inner.set_retry_observer(observer),
+            Self::Speakeasy(session) => {
+                let observer = if session.federation {
+                    Some(super::inference::keep_exhausted_budget(observer))
+                } else {
+                    observer
+                };
+                session.inner.set_retry_observer(observer);
+            }
             Self::Anthropic(_, _, slot) => *slot = observer,
             Self::Gemini(session, _) => session.set_retry_observer(observer),
         }

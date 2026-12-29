@@ -473,9 +473,12 @@ async fn finite_federation_budget_retries_every_rejection() {
             server.exchange("access-secret", 3600);
             server.enqueue(rejection);
             server.enqueue(completion(streaming));
-            let (session, _) = federation_session(adapter, budget.resilience()).await;
+            let (session, retries) = federation_session(adapter, budget.resilience()).await;
             let events = run_session(session).await.unwrap();
             assert!(!format!("{events:?}").contains("access-secret"));
+            let retries = serde_json::to_string(&*retries.lock().unwrap()).unwrap();
+            assert!(retries.contains(&status.to_string()), "{retries}");
+            assert!(!retries.contains("access-secret"));
             let requests = server.drain();
             assert_eq!(requests.len(), 4, "HTTP {status}");
             for request in &requests[2..] {
@@ -487,34 +490,57 @@ async fn finite_federation_budget_retries_every_rejection() {
 }
 
 #[tokio::test]
-async fn finite_federation_budget_stops_permanent_rejections_without_leaking() {
-    for streaming in [false, true] {
-        let budget = RequestBudget::try_from(1).unwrap();
+async fn exhausted_federation_budget_reports_the_last_rejection_without_leaking() {
+    use agentkit_loop::UpstreamErrorKind;
+    for (streaming, quota) in [(false, false), (true, false), (true, true)] {
+        // The first retry must wait longer than the budget allows.
+        let resilience = agentkit_http::ResilienceConfig {
+            retry_budget: Duration::from_secs(1),
+            initial_backoff: Duration::from_secs(3600),
+            max_backoff: Duration::from_secs(3600),
+            ..RequestBudget::default().resilience()
+        };
         let mut server = Server::start().await;
         let (_dir, path) = source();
-        let adapter = server.adapter_with_budget(
+        let adapter = server.adapter(
             path,
             "https://inference.example/resource",
             ProviderKind::Speakeasy,
             streaming,
-            budget,
         );
         server.exchange("access-secret", 3600);
-        // The server answers HTTP 400 once its scripted replies run out.
-        let (session, _) = federation_session(adapter, budget.resilience()).await;
-        let error = match run_session(session).await {
-            Ok(_) => panic!("a permanent rejection unexpectedly succeeded"),
-            Err(error) => format!("{error:?}"),
+        let (status, code) = if quota {
+            let raw = r#"{"error":{"code":"insufficient_quota","message":"access-secret"}}"#;
+            server.enqueue(Reply {
+                status: 429,
+                ..Reply::json(serde_json::json!({"error":{"code":429,"metadata":{"raw":raw}}}))
+            });
+            (429, UpstreamErrorKind::InsufficientQuota)
+        } else {
+            server.enqueue(Reply::status(400));
+            (400, UpstreamErrorKind::Unknown)
         };
-        for secret in [
-            ASSERTION,
-            "access-secret",
-            "server echoed",
-            "legacy-key-secret",
-        ] {
-            assert!(!error.contains(secret), "credential leaked in refusal");
+        let (session, retries) = federation_session(adapter, resilience).await;
+        let error = match run_session(session).await {
+            Ok(_) => panic!("a rejection beyond the budget unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        let failure = error.provider_failure().unwrap();
+        assert_eq!(failure.reason, ProviderFailureReason::RetryBudget);
+        assert_eq!(failure.upstream.http_status, Some(status));
+        assert_eq!(failure.upstream.code, code);
+        let retries = serde_json::to_string(&*retries.lock().unwrap()).unwrap();
+        for reported in [format!("{error:?} {error}"), retries] {
+            for secret in [
+                ASSERTION,
+                "access-secret",
+                "server echoed",
+                "legacy-key-secret",
+            ] {
+                assert!(!reported.contains(secret), "credential leaked in refusal");
+            }
         }
-        assert!(server.drain().len() > 3, "a finite budget must still retry");
+        assert_eq!(server.drain().len(), 3);
     }
 }
 
