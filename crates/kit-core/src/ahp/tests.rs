@@ -924,10 +924,14 @@ async fn failed_tools_can_inject_recovery_context_without_becoming_successful() 
 }
 
 fn oversized_binary_output() -> ToolOutput {
+    binary_output(crate::managed_files::MAX_FILE_BYTES as usize + 1)
+}
+
+fn binary_output(size: usize) -> ToolOutput {
     ToolOutput::Parts(vec![Part::Media(agentkit_core::MediaPart::new(
         Modality::Image,
         "image/png",
-        DataRef::inline_bytes(vec![42; 4 * 1024 * 1024 + 1]),
+        DataRef::inline_bytes(vec![42; size]),
     ))])
 }
 
@@ -2862,6 +2866,49 @@ async fn concurrent_tools_keep_request_session_and_turn() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn text_follow_up_replays_maximum_managed_image_through_hooks() {
+    let mut subscription = intercept(&["model.request.before"]);
+    subscription["content"]["media"] = json!("metadata");
+    let (hooks, backend) = hooks(vec![subscription]);
+    let model = Model::default();
+    let adapter = HookedAdapter::new(
+        model.clone(),
+        Some(hooks),
+        SessionStartInputTrigger::Startup,
+    );
+    let mut session = adapter
+        .start_session(SessionConfig::new("replay"))
+        .await
+        .unwrap();
+    let result = ToolResultPart::success(
+        "image",
+        binary_output(crate::managed_files::MAX_FILE_BYTES as usize),
+    );
+    let history = Arc::new(Item::new(ItemKind::Tool, vec![Part::ToolResult(result)]));
+    session
+        .begin_turn(
+            TurnRequest {
+                session_id: SessionId::new("replay"),
+                turn_id: TurnId::new("follow-up"),
+                transcript: vec![
+                    history.clone(),
+                    Arc::new(Item::text(ItemKind::User, "continue")),
+                ],
+                available_tools: Arc::default(),
+                cache: None,
+                metadata: MetadataMap::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let events = backend.events("model.request.before");
+    let parts = events[0]["items"][0]["parts"].as_array().unwrap();
+    assert!(parts.iter().any(|part| part["kind"] == "attachment"));
+    assert_eq!(model.requests.lock().unwrap()[0][0].parts, history.parts);
 }
 
 #[tokio::test]
