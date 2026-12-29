@@ -11,6 +11,7 @@ use super::*;
 use crate::request_budget::RequestBudget;
 use crate::workload_auth::{Config, Grant};
 use agentkit_core::{Item, ItemKind, MetadataMap, SessionId, TurnId};
+use agentkit_loop::{ProviderFailureReason, ProviderRetryEvent};
 use std::path::PathBuf;
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::io::AsyncReadExt;
@@ -526,6 +527,33 @@ async fn federation_providers_keep_independent_tokens_and_cached_grants() {
     }
 }
 
+/// Federation over a retry policy the public request budget cannot express.
+async fn federation_session(
+    adapter: KitAdapter,
+    resilience: agentkit_http::ResilienceConfig,
+) -> (KitSession, Arc<std::sync::Mutex<Vec<ProviderRetryEvent>>>) {
+    let KitAdapter::Speakeasy(adapter) = adapter else {
+        panic!("expected a workload adapter")
+    };
+    let inner = CompletionsAdapter::with_client(adapter.provider, adapter.client)
+        .with_resilience(resilience)
+        .start_session(SessionConfig::new("federation-contract"))
+        .await
+        .unwrap();
+    let mut session = KitSession::Speakeasy(SpeakeasyKitSession {
+        inner,
+        context_window: None,
+        federation: true,
+        system_prompt_cache: crate::provider::adapter::SystemPromptProjectionCache::default(),
+    });
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = events.clone();
+    session.set_retry_observer(Some(Arc::new(move |event| {
+        captured.lock().unwrap().push(event);
+    })));
+    (session, events)
+}
+
 #[tokio::test]
 async fn federation_success_status_error_frames_are_redacted() {
     for (streaming, body) in [
@@ -552,30 +580,119 @@ async fn federation_success_status_error_frames_are_redacted() {
             ProviderKind::OpenRouter,
             streaming,
         );
-        server.exchange("access-secret", 3600);
-        server.enqueue(Reply {
-            status: 200,
-            challenge: None,
-            body_delay: Duration::ZERO,
-            content_type: if streaming {
-                "text/event-stream"
-            } else {
-                "application/json"
+        // The default policy would retry these failures until cancelled.
+        let (session, events) = federation_session(
+            adapter,
+            agentkit_http::ResilienceConfig {
+                max_retries: 1,
+                initial_backoff: Duration::ZERO,
+                ..RequestBudget::default().resilience()
             },
-            body: body.into(),
-        });
-        let error = match run_turn(&adapter).await {
+        )
+        .await;
+        server.exchange("access-secret", 3600);
+        let sends = if streaming { 2 } else { 1 };
+        for _ in 0..sends {
+            server.enqueue(Reply {
+                status: 200,
+                challenge: None,
+                body_delay: Duration::ZERO,
+                content_type: if streaming {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+                body: body.into(),
+            });
+        }
+        let error = match run_session(session).await {
             Ok(_) => panic!("error frame unexpectedly succeeded"),
-            Err(error) => format!("{error:?}"),
+            Err(error) => error,
         };
         assert!(
-            error.contains("workload inference response failed"),
-            "{error}"
+            error.provider_failure().is_some_and(|failure| {
+                failure.reason == ProviderFailureReason::RetryExhausted
+                    && failure.last_attempt_reason == Some(ProviderFailureReason::ResponseFailed)
+            }) || error
+                .to_string()
+                .contains("workload inference response failed"),
+            "{error:?}"
         );
-        assert!(!error.contains("access-secret"));
-        assert!(!error.contains(ASSERTION));
-        assert_eq!(server.drain().len(), 3);
+        let events = events.lock().unwrap();
+        let (last, scheduled) = events.split_last().unwrap();
+        assert!(matches!(last, ProviderRetryEvent::Stopped(_)), "{last:?}");
+        assert_eq!(scheduled.len(), sends - 1);
+        for reported in [
+            format!("{error:?} {error}"),
+            serde_json::to_string(&*events).unwrap(),
+        ] {
+            assert!(!reported.contains("access-secret"), "{reported}");
+            assert!(!reported.contains(ASSERTION), "{reported}");
+        }
+        assert_eq!(server.drain().len(), 2 + sends);
     }
+}
+
+#[tokio::test]
+async fn unbounded_federation_retries_are_visible_spaced_and_cancellable() {
+    let mut server = Server::start().await;
+    let (_dir, path) = source();
+    let adapter = server.adapter(
+        path,
+        "https://inference.example/resource",
+        ProviderKind::OpenRouter,
+        true,
+    );
+    let policy = RequestBudget::default().resilience();
+    assert!(policy.is_unbounded());
+    let (initial, longest) = (policy.initial_backoff, policy.max_backoff);
+    let (mut session, _) = federation_session(adapter, policy).await;
+    let controller = agentkit_core::CancellationController::new();
+    let cancellation = controller.handle().checkpoint();
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = events.clone();
+    session.set_retry_observer(Some(Arc::new(move |event| {
+        let mut events = captured.lock().unwrap();
+        events.push(event);
+        if events.len() == 3 {
+            controller.interrupt();
+        }
+    })));
+    server.exchange("access-secret", 3600);
+    // Once this reply is used, the server refuses every request with HTTP 400.
+    server.enqueue(Reply {
+        content_type: "text/event-stream",
+        ..Reply::json(serde_json::json!(null))
+    });
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut turn = session.begin_turn(request(), Some(&cancellation)).await?;
+        while turn.next_event(Some(&cancellation)).await?.is_some() {}
+        Ok::<_, LoopError>(())
+    })
+    .await
+    .expect("cancellation did not stop the retries");
+    assert!(matches!(result, Err(LoopError::Cancelled)), "{result:?}");
+
+    let events = events.lock().unwrap();
+    let (last, scheduled) = events.split_last().unwrap();
+    assert!(
+        matches!(last, ProviderRetryEvent::Stopped(failure)
+            if failure.reason == ProviderFailureReason::Cancelled),
+        "{last:?}"
+    );
+    assert_eq!(scheduled.len(), 3);
+    for event in scheduled {
+        let ProviderRetryEvent::Scheduled(progress) = event else {
+            panic!("unexpected event: {event:?}")
+        };
+        let retry = u32::try_from(progress.accounting.attempts).unwrap();
+        let ceiling = initial
+            .saturating_mul(1 << (retry - 1).min(16))
+            .min(longest);
+        assert!(progress.next_delay <= ceiling, "{progress:?}");
+    }
+    // Quick retries are throttled in the notices, never in the send count.
+    assert!(server.drain().len() >= 2 + scheduled.len());
 }
 
 #[tokio::test]
