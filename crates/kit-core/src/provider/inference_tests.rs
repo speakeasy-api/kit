@@ -490,14 +490,15 @@ async fn finite_federation_budget_retries_every_rejection() {
 }
 
 #[tokio::test]
-async fn exhausted_federation_budget_reports_the_last_rejection_without_leaking() {
+async fn exhausted_federation_budget_reports_the_final_rejection_without_leaking() {
     use agentkit_loop::UpstreamErrorKind;
     for (streaming, quota) in [(false, false), (true, false), (true, true)] {
-        // The first retry must wait longer than the budget allows.
+        // Jitter picks any delay up to the cap, so make one within the budget
+        // practically impossible.
         let resilience = agentkit_http::ResilienceConfig {
             retry_budget: Duration::from_secs(1),
-            initial_backoff: Duration::from_secs(3600),
-            max_backoff: Duration::from_secs(3600),
+            initial_backoff: Duration::from_secs(u32::MAX as u64),
+            max_backoff: Duration::from_secs(u32::MAX as u64),
             ..RequestBudget::default().resilience()
         };
         let mut server = Server::start().await;

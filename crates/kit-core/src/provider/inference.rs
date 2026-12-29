@@ -459,7 +459,7 @@ tokio::task_local! {
 }
 
 /// Completions returns only text when the retry budget runs out, and that text is
-/// redacted. Its terminal event keeps the last HTTP status and error code.
+/// redacted. Its terminal event keeps the final attempt's status and code.
 pub(super) fn keep_exhausted_budget(
     observer: Option<Arc<dyn RetryObserver>>,
 ) -> Arc<dyn RetryObserver> {
