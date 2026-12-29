@@ -3034,9 +3034,9 @@ async fn persistent_provider_failure_retains_private_span_context() {
         return;
     }
 
-    // This test needs a terminal 400 to exercise fatal logging. The default
+    // Exhaust the shortest budget to exercise fatal logging. The default
     // unbounded request would retry the loopback refusal until cancelled.
-    crate::request_budget::RequestBudget::try_from(5)
+    crate::request_budget::RequestBudget::try_from(1)
         .unwrap()
         .initialize()
         .unwrap();
@@ -3052,7 +3052,13 @@ async fn persistent_provider_failure_retains_private_span_context() {
         fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
             let span = ctx.span(&id).unwrap();
             let name = span.metadata().name();
-            if matches!(name, "chat" | "agent.turn") && !self.directory.exists() {
+            // Retry notices share this directory and precede the fatal log.
+            let logged = std::fs::read_dir(&self.directory).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            });
+            if matches!(name, "chat" | "agent.turn") && !logged {
                 self.names.lock().unwrap().push(name);
             }
         }

@@ -16,7 +16,7 @@ use agentkit_loop::{
 };
 use agentkit_provider_openai::{
     OpenAIResponsesAdapter, OpenAIResponsesConfig, OpenAIResponsesLimits, OpenAIResponsesSession,
-    OpenAIResponsesTransport, OpenAIResponsesTurn as UpstreamOpenAIResponsesTurn,
+    OpenAIResponsesTransport, OpenAIResponsesTurn,
 };
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -607,7 +607,7 @@ impl OpenAiSubscriptionAdapter {
         config: OpenAIResponsesConfig,
         session: SessionConfig,
         purpose: SessionPurpose,
-    ) -> Result<(ResponsesSession, Option<Box<PendingModeHint>>), LoopError> {
+    ) -> Result<(OpenAIResponsesSession, Option<Box<PendingModeHint>>), LoopError> {
         let modes = self.execution_modes;
         let client = super::retry::with_terminal_log(
             self.responses_client.clone(),
@@ -628,8 +628,7 @@ impl OpenAiSubscriptionAdapter {
                 })
             });
         let adapter = OpenAIResponsesAdapter::with_client(config, client);
-        let mut inner = ResponsesSession::start(adapter, session).await?;
-        inner.allow_replay = purpose == SessionPurpose::Foreground;
+        let inner = adapter.start_session(session).await?;
         Ok((inner, pending))
     }
 
@@ -1668,12 +1667,9 @@ fn estimated_item_bytes(item: &agentkit_core::Item) -> usize {
         .saturating_add(estimated_metadata_bytes(&item.metadata))
 }
 
-mod recovery;
-use recovery::{ResponsesSession, ResponsesTurn};
-
 pub struct OpenAiSubscriptionSession {
     pending_hint: Option<Box<PendingModeHint>>,
-    inner: ResponsesSession,
+    inner: OpenAIResponsesSession,
     context_window: Arc<ContextWindowDiscovery>,
     authentication_binding: String,
     image_cache: ImageNormalizationCache,
@@ -1715,13 +1711,13 @@ impl ModelSession for OpenAiSubscriptionSession {
                     .clone()
                     .with_reasoning_effort(effort.wire_id());
                 let adapter = OpenAIResponsesAdapter::with_client(config, pending.client.clone());
-                let mut inner = ResponsesSession::start(adapter, pending.session.clone()).await?;
+                let mut inner = adapter.start_session(pending.session.clone()).await?;
                 inner.set_retry_observer(pending.retry_observer.clone());
                 self.inner = inner;
             }
             self.pending_hint = None;
         }
-        let model = self.inner.model.as_deref().unwrap_or("unknown");
+        let model = self.inner.model_name().unwrap_or("unknown");
         request = super::adapter::project_tool_output_images(
             request,
             supports_tool_output_images(model),
@@ -1773,7 +1769,7 @@ impl ModelSession for OpenAiSubscriptionSession {
             normalized?
         };
         self.inner
-            .begin(request, cancellation)
+            .begin_turn(request, cancellation)
             .await
             .map(|inner| OpenAiSubscriptionTurn {
                 inner,
@@ -1781,7 +1777,7 @@ impl ModelSession for OpenAiSubscriptionSession {
             })
     }
     fn model_name(&self) -> Option<&str> {
-        self.inner.model.as_deref()
+        self.inner.model_name()
     }
     fn provider_name(&self) -> Option<&str> {
         Some("openai-subscription")
@@ -2208,7 +2204,7 @@ fn encode_image_to_budget(
 }
 
 pub struct OpenAiSubscriptionTurn {
-    inner: ResponsesTurn,
+    inner: OpenAIResponsesTurn,
     context_window: Arc<ContextWindowDiscovery>,
 }
 
@@ -3274,12 +3270,11 @@ mod tests {
     async fn selected_image_normalization_failure_does_not_invite_program_retry() {
         let config =
             OpenAIResponsesConfig::chatgpt_private("gpt-5.4", Authentication::bearer("test-key"));
-        let inner = ResponsesSession::start(
-            OpenAIResponsesAdapter::new(config).unwrap(),
-            SessionConfig::new("image-session"),
-        )
-        .await
-        .unwrap();
+        let inner = OpenAIResponsesAdapter::new(config)
+            .unwrap()
+            .start_session(SessionConfig::new("image-session"))
+            .await
+            .unwrap();
         let mut session = OpenAiSubscriptionSession {
             inner,
             pending_hint: None,

@@ -93,7 +93,7 @@ async fn configured_session(
     );
     let adapter = OpenAIResponsesAdapter::new(config).unwrap();
     OpenAiSubscriptionSession {
-        inner: ResponsesSession::start(adapter, session).await.unwrap(),
+        inner: adapter.start_session(session).await.unwrap(),
         pending_hint: None,
         context_window: super::tests::context_window(Some(200_000)),
         authentication_binding,
@@ -509,9 +509,10 @@ async fn proxy_title_stops_on_the_first_malformed_stream() {
         .unwrap();
     peer.join().unwrap();
     let Err(LoopError::ProviderFailure(failure)) = result else {
-        panic!("expected a protocol failure")
+        panic!("expected a provider failure")
     };
-    assert_eq!(failure.reason, Failure::Protocol);
+    assert_eq!(failure.reason, Failure::RetryExhausted);
+    assert_eq!(failure.last_attempt_reason, Some(Failure::Protocol));
     assert_eq!(failure.accounting.attempts, 1);
 }
 
@@ -551,7 +552,7 @@ async fn subscription_retries_one_malformed_stream_and_replaces_partial_output_o
             if replace {
                 config = config.with_response_attempt_supersession();
             }
-            let mut session = configured_session(&endpoint, 0, config).await;
+            let mut session = configured_session(&endpoint, 1, config).await;
             let (tx, events) = std::sync::mpsc::channel();
             session.set_retry_observer(Some(Arc::new(move |event| tx.send(event).unwrap())));
             let mut turn = begin(&mut session, false).await;
@@ -568,8 +569,13 @@ async fn subscription_retries_one_malformed_stream_and_replaces_partial_output_o
                             Err(LoopError::ProviderFailure(failure)) if !succeeds => {
                                 assert_eq!(
                                     failure.reason,
-                                    agentkit_loop::ProviderFailureReason::Protocol
+                                    if partial {
+                                        Failure::Protocol
+                                    } else {
+                                        Failure::RetryExhausted
+                                    }
                                 );
+                                assert_eq!(failure.last_attempt_reason, Some(Failure::Protocol));
                                 assert_eq!(
                                     failure.accounting.attempts,
                                     if partial { 1 } else { 2 }
@@ -612,13 +618,15 @@ async fn subscription_retries_one_malformed_stream_and_replaces_partial_output_o
 }
 
 #[tokio::test]
-async fn subscription_protocol_replay_preserves_unclassified_retry_limit() {
+async fn subscription_retries_opaque_and_malformed_failures_until_success() {
     let (endpoint, peer) = server(|listener| {
-        // Five opaque failures consume the allowance. A protocol replay must
-        // not grant another five retries for the same logical request.
-        for attempt in 1..=7 {
+        for attempt in 1..=8 {
             let mut socket = tungstenite::accept(accept(&listener)).unwrap();
             receive(&mut socket, false);
+            if attempt == 8 {
+                success(&mut socket, "retried", "first answer");
+                continue;
+            }
             let frame = if attempt == 6 {
                 "invalid-json"
             } else {
@@ -629,13 +637,7 @@ async fn subscription_protocol_replay_preserves_unclassified_retry_limit() {
     });
     let mut session = session_with_retries(&endpoint, usize::MAX).await;
     let mut turn = begin(&mut session, false).await;
-    let error = tokio::time::timeout(WAIT, turn.next_event(None))
-        .await
-        .unwrap()
-        .unwrap_err();
-    let failure = error.provider_failure().unwrap();
-    assert_eq!(failure.reason, Failure::RetryExhausted);
-    assert_eq!(failure.accounting.attempts, 7);
+    finished(&mut turn, "retried", "first answer").await;
     peer.join().unwrap();
 }
 
@@ -646,7 +648,7 @@ async fn subscription_cancellation_during_protocol_backoff_stops_replay() {
         receive(&mut socket, false);
         socket.send(Message::Text("invalid-json".into())).unwrap();
     });
-    let mut session = session(&endpoint).await;
+    let mut session = session_with_retries(&endpoint, 1).await;
     let controller = agentkit_core::CancellationController::new();
     let cancellation = controller.handle().checkpoint();
     let (tx, events) = std::sync::mpsc::channel();
@@ -698,7 +700,7 @@ async fn subscription_protocol_replay_preserves_routing_and_tool_continuation() 
         assert_eq!(wire["input"][0]["output"], "found");
         success(&mut recovered, "continued", "second answer");
     });
-    let mut session = session(&endpoint).await;
+    let mut session = session_with_retries(&endpoint, 1).await;
     let mut request = request(false);
     let mut turn = begin_request(&mut session, request.clone()).await;
     request
@@ -727,7 +729,7 @@ async fn subscription_protocol_supersession_precedes_reopen_and_releases_on_canc
     });
     let mut session = configured_session(
         &endpoint,
-        0,
+        1,
         SessionConfig::new("session").with_response_attempt_supersession(),
     )
     .await;
@@ -754,7 +756,7 @@ async fn subscription_protocol_observer_unwind_releases_session() {
         receive(&mut next, true);
         success(&mut next, "next", "second answer");
     });
-    let mut session = session(&endpoint).await;
+    let mut session = session_with_retries(&endpoint, 1).await;
     session.set_retry_observer(Some(Arc::new(|event| {
         if matches!(event, Retry::Scheduled(_)) {
             panic!("observer stopped")
@@ -769,148 +771,6 @@ async fn subscription_protocol_observer_unwind_releases_session() {
     let mut next = begin(&mut session, true).await;
     finished(&mut next, "next", "second answer").await;
     peer.join().unwrap();
-}
-
-#[tokio::test]
-async fn subscription_protocol_replay_respects_original_budget() {
-    let (endpoint, peer) = server(|listener| {
-        let mut socket = tungstenite::accept(accept(&listener)).unwrap();
-        receive(&mut socket, false);
-        socket.send(Message::Text("invalid-json".into())).unwrap();
-    });
-    let mut session = session(&endpoint).await;
-    session.inner.budget = Duration::ZERO;
-    let mut turn = begin(&mut session, false).await;
-    assert!(
-        matches!(turn.next_event(None).await, Err(LoopError::ProviderFailure(failure)) if failure.reason == Failure::RetryBudget && failure.accounting.attempts == 1)
-    );
-    peer.join().unwrap();
-}
-
-#[tokio::test]
-async fn subscription_dropped_protocol_reopen_keeps_the_send_and_backoff() {
-    for cancel in [false, true] {
-        let (started, pending) = tokio::sync::oneshot::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        let (endpoint, peer) = server(move |listener| {
-            let mut first = tungstenite::accept(accept(&listener)).unwrap();
-            receive(&mut first, false);
-            first.send(Message::Text("invalid-json".into())).unwrap();
-            let socket = accept(&listener);
-            // The replacement upgrade request is already on the wire, but
-            // begin_turn cannot finish until we permit the handshake.
-            assert_eq!(socket.peek(&mut [0]).unwrap(), 1);
-            started.send(()).unwrap();
-            released.recv_timeout(WAIT).unwrap();
-            if !cancel {
-                let mut replacement = tungstenite::accept(socket).unwrap();
-                receive(&mut replacement, false);
-                success(&mut replacement, "recovered", "fresh answer");
-            }
-        });
-        let mut session = session(&endpoint).await;
-        let (tx, events) = std::sync::mpsc::channel();
-        session.set_retry_observer(Some(Arc::new(move |event| tx.send(event).unwrap())));
-        let mut turn = begin(&mut session, false).await;
-        tokio::select! {
-            result = turn.next_event(None) => panic!("unexpected completion: {result:?}"),
-            result = pending => result.unwrap(),
-        }
-        let Retry::Scheduled(progress) = events.try_recv().unwrap() else {
-            panic!("expected schedule")
-        };
-        if cancel {
-            turn.on_cancelled();
-            release.send(()).unwrap();
-        } else {
-            release.send(()).unwrap();
-            finished(&mut turn, "recovered", "fresh answer").await;
-        }
-        let accounting = match events.try_recv().unwrap() {
-            Retry::Stopped(failure) if cancel && failure.reason == Failure::Cancelled => {
-                failure.accounting
-            }
-            Retry::Succeeded { accounting, .. } if !cancel => accounting,
-            event => panic!("unexpected terminal observation: {event:?}"),
-        };
-        assert_eq!(accounting.attempts, 2);
-        assert_eq!(accounting.completed_backoff, progress.next_delay);
-        assert!(events.try_recv().is_err());
-        peer.join().unwrap();
-    }
-}
-
-async fn assert_subscription_protocol_deadline_wins(streaming: bool) {
-    let (started, pending) = tokio::sync::oneshot::channel();
-    let (release, released) = std::sync::mpsc::channel();
-    let (ready, readable) = tokio::sync::oneshot::channel();
-    let (endpoint, peer) = server(move |listener| {
-        let mut first = tungstenite::accept(accept(&listener)).unwrap();
-        receive(&mut first, false);
-        first.send(Message::Text("invalid-json".into())).unwrap();
-        let socket = accept(&listener);
-        if streaming {
-            let mut replacement = tungstenite::accept(socket).unwrap();
-            receive(&mut replacement, false);
-            started.send(()).unwrap();
-            released.recv_timeout(WAIT).unwrap();
-            success(&mut replacement, "late", "too late");
-            ready.send(()).unwrap();
-        } else {
-            assert_eq!(socket.peek(&mut [0]).unwrap(), 1);
-            started.send(()).unwrap();
-            released.recv_timeout(WAIT).unwrap();
-            let mut replacement = tungstenite::accept(socket).unwrap();
-            ready.send(()).unwrap();
-            assert!(
-                matches!(replacement.read(), Err(_) | Ok(Message::Close(_))),
-                "sent response.create after expiry"
-            );
-        }
-    });
-    let mut session = session(&endpoint).await;
-    let budget = Duration::from_secs(60);
-    session.inner.budget = budget;
-    let (tx, events) = std::sync::mpsc::channel();
-    session.set_retry_observer(Some(Arc::new(move |event| tx.send(event).unwrap())));
-    let mut turn = begin(&mut session, false).await;
-    // Suspend the same next_event future and make the peer's response
-    // readable before resuming it with an expired logical deadline.
-    let mut next = std::pin::pin!(turn.next_event(None));
-    tokio::select! {
-        result = &mut next => panic!("unexpected completion: {result:?}"),
-        result = pending => result.unwrap(),
-    }
-    release.send(()).unwrap();
-    readable.await.unwrap();
-    tokio::time::pause();
-    tokio::time::advance(budget).await;
-    let result = next.await;
-    tokio::time::resume();
-    let Err(LoopError::ProviderFailure(failure)) = result else {
-        panic!("expected budget failure")
-    };
-    assert_eq!(failure.reason, Failure::RetryBudget);
-    assert_eq!(failure.accounting.attempts, 2);
-    let Retry::Scheduled(progress) = events.try_recv().unwrap() else {
-        panic!("expected schedule")
-    };
-    assert_eq!(failure.accounting.completed_backoff, progress.next_delay);
-    assert!(matches!(events.try_recv(), Ok(Retry::Stopped(stopped)) if stopped == *failure));
-    assert!(events.try_recv().is_err());
-    tokio::task::spawn_blocking(move || peer.join().unwrap())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn subscription_protocol_deadline_wins_ready_handshake() {
-    assert_subscription_protocol_deadline_wins(false).await;
-}
-
-#[tokio::test]
-async fn subscription_protocol_deadline_wins_ready_stream() {
-    assert_subscription_protocol_deadline_wins(true).await;
 }
 
 #[tokio::test]
@@ -1193,6 +1053,41 @@ async fn subscription_retries_uncorrelated_overload_on_fresh_socket() {
     }
 }
 
+#[tokio::test]
+async fn subscription_replaces_a_socket_that_reached_its_connection_limit() {
+    let (endpoint, peer) = server(|listener| {
+        let mut expired = tungstenite::accept(accept(&listener)).unwrap();
+        receive(&mut expired, false);
+        success(&mut expired, "first-response", "first answer");
+        let incremental = receive_wire(&mut expired);
+        assert_eq!(incremental["previous_response_id"], "first-response");
+        // The service refuses more work on an hour-old socket with a client-error status.
+        let limit = json!({
+            "type": "error",
+            "status": 400,
+            "error": {
+                "type": "invalid_request_error",
+                "code": "websocket_connection_limit_reached",
+                "message": "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue."
+            }
+        });
+        expired
+            .send(Message::Text(limit.to_string().into()))
+            .unwrap();
+        // A fresh socket has no checkpoint, so it must carry the full transcript.
+        let mut fresh = tungstenite::accept(accept(&listener)).unwrap();
+        receive(&mut fresh, true);
+        success(&mut fresh, "retried", "second answer");
+    });
+    let mut session = session_with_retries(&endpoint, 1).await;
+    let mut first = begin(&mut session, false).await;
+    finished(&mut first, "first-response", "first answer").await;
+    drop(first);
+    let mut turn = begin(&mut session, true).await;
+    finished(&mut turn, "retried", "second answer").await;
+    peer.join().unwrap();
+}
+
 fn http_answer(id: &str) -> String {
     response(id, "HTTP answer")
         .into_iter()
@@ -1205,7 +1100,7 @@ fn http_answer(id: &str) -> String {
         .collect()
 }
 
-async fn http_session(endpoint: &str) -> ResponsesSession {
+async fn http_session(endpoint: &str) -> OpenAIResponsesSession {
     retry_session(
         endpoint,
         Authentication::bearer("loopback-only"),
@@ -1218,7 +1113,7 @@ async fn retry_session(
     endpoint: &str,
     authentication: Authentication,
     transport: OpenAIResponsesTransport,
-) -> ResponsesSession {
+) -> OpenAIResponsesSession {
     let config = subscription_responses_config(
         endpoint,
         "gpt-5.4".into(),
@@ -1232,7 +1127,8 @@ async fn retry_session(
         config,
         crate::request_budget::RequestBudget::default().inference_client(client),
     );
-    ResponsesSession::start(adapter, SessionConfig::new("session"))
+    adapter
+        .start_session(SessionConfig::new("session"))
         .await
         .unwrap()
 }
@@ -1257,13 +1153,13 @@ async fn subscription_failed_refresh_does_not_replay_a_historical_401() {
     let (endpoint, peer) = server(|listener| {
         http(&listener, "401 Unauthorized", "");
     });
-    let session = retry_session(
+    let mut session = retry_session(
         &endpoint,
         Authentication::new(RefusedRefresh),
         OpenAIResponsesTransport::Http,
     )
     .await;
-    let error = tokio::time::timeout(WAIT, session.begin(request(false), None))
+    let error = tokio::time::timeout(WAIT, session.begin_turn(request(false), None))
         .await
         .unwrap()
         .err()
@@ -1288,7 +1184,7 @@ async fn subscription_retries_statuses_until_success() {
     let (tx, events) = std::sync::mpsc::channel();
     session.set_retry_observer(Some(Arc::new(move |event| tx.send(event).unwrap())));
     tokio::time::timeout(WAIT, async {
-        let mut turn = session.begin(request(false), None).await.unwrap();
+        let mut turn = session.begin_turn(request(false), None).await.unwrap();
         loop {
             match turn.next_event(None).await.unwrap() {
                 Some(ModelTurnEvent::Finished(_)) => break,
@@ -1317,7 +1213,7 @@ async fn subscription_retries_statuses_until_success() {
 }
 
 #[tokio::test]
-async fn subscription_does_not_replay_an_uncorrelated_reused_socket_failure() {
+async fn subscription_reused_socket_failure_respects_the_retry_limit() {
     let (endpoint, peer) = server(|listener| {
         let mut socket = tungstenite::accept(accept(&listener)).unwrap();
         receive(&mut socket, false);
@@ -1344,7 +1240,8 @@ async fn subscription_does_not_replay_an_uncorrelated_reused_socket_failure() {
         .unwrap()
         .unwrap_err();
     let failure = error.provider_failure().unwrap();
-    assert_eq!(failure.reason, Failure::ResponseFailed);
+    assert_eq!(failure.reason, Failure::RetryExhausted);
+    assert_eq!(failure.last_attempt_reason, Some(Failure::ResponseFailed));
     assert_eq!(failure.accounting.attempts, 1);
     peer.join().unwrap();
 }
@@ -1371,9 +1268,12 @@ async fn subscription_rejected_upgrade_honors_retry_after_and_remains_cancellabl
         }
     })));
     assert!(matches!(
-        tokio::time::timeout(WAIT, session.begin(request(false), Some(&cancellation)))
-            .await
-            .unwrap(),
+        tokio::time::timeout(
+            WAIT,
+            session.begin_turn(request(false), Some(&cancellation))
+        )
+        .await
+        .unwrap(),
         Err(LoopError::Cancelled)
     ));
     let progress = events.try_recv().unwrap();
@@ -1400,16 +1300,19 @@ async fn subscription_honors_rejection_hint_and_releases_session_on_cancel() {
         }
     })));
     assert!(matches!(
-        tokio::time::timeout(WAIT, session.begin(request(false), Some(&cancellation)))
-            .await
-            .unwrap(),
+        tokio::time::timeout(
+            WAIT,
+            session.begin_turn(request(false), Some(&cancellation))
+        )
+        .await
+        .unwrap(),
         Err(LoopError::Cancelled)
     ));
     assert!(matches!(events.try_recv(), Ok(Retry::Scheduled(_))));
     assert!(
         matches!(events.try_recv(), Ok(Retry::Stopped(failure)) if failure.reason == Failure::Cancelled)
     );
-    let _next = session.begin(request(false), None).await.unwrap();
+    let _next = session.begin_turn(request(false), None).await.unwrap();
     peer.join().unwrap();
 }
 

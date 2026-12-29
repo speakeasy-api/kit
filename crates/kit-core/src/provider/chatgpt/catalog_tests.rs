@@ -465,7 +465,7 @@ async fn title_sessions_skip_catalog_discovery_and_keep_proxy_model() {
             result = adapter.start_subscription(SessionConfig::new("title"), SessionPurpose::Title) => result.unwrap(),
             _ = listener.accept() => panic!("title startup requested the model catalog"),
         };
-        assert_eq!(session.inner.model.as_deref(), Some(model));
+        assert_eq!(session.inner.model_name(), Some(model));
         assert!(session.context_window.worker.is_none());
         assert!(session.pending_hint.is_none());
     }
