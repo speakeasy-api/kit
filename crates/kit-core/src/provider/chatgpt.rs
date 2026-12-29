@@ -1223,9 +1223,12 @@ fn subscription_responses_config(
     resilience: ResilienceConfig,
     reasoning_effort: Option<ReasoningEffort>,
 ) -> OpenAIResponsesConfig {
+    // Pings keep the idle timer from firing on a request that stopped advancing.
+    let stalled = resilience.stream_idle_timeout;
     let mut config = OpenAIResponsesConfig::chatgpt_private(model, authentication)
         .with_endpoint(endpoint)
         .with_transport(OpenAIResponsesTransport::Auto)
+        .with_progress_timeouts(stalled, stalled)
         .with_websocket_no_proxy(true)
         .with_originator("kit")
         .with_user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))

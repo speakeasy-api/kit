@@ -67,6 +67,19 @@ async fn configured_session(
     max_retries: usize,
     session: SessionConfig,
 ) -> OpenAiSubscriptionSession {
+    session_with_idle_timeout(endpoint, max_retries, session, WAIT).await
+}
+
+async fn stalling_session(endpoint: &str, idle: Duration) -> OpenAiSubscriptionSession {
+    session_with_idle_timeout(endpoint, 1, SessionConfig::new("session"), idle).await
+}
+
+async fn session_with_idle_timeout(
+    endpoint: &str,
+    max_retries: usize,
+    session: SessionConfig,
+    idle: Duration,
+) -> OpenAiSubscriptionSession {
     // Exercise Kit's real transport selection and request policy; override only
     // the destination, dummy authentication, and bounded test timeouts.
     let authentication = Authentication::bearer("loopback-only");
@@ -85,7 +98,7 @@ async fn configured_session(
             max_retries,
             retry_budget: WAIT,
             attempt_timeout: Some(WAIT),
-            stream_idle_timeout: Some(WAIT),
+            stream_idle_timeout: Some(idle),
             initial_backoff: Duration::ZERO,
             max_backoff: Duration::ZERO,
         },
@@ -1051,6 +1064,27 @@ async fn subscription_retries_uncorrelated_overload_on_fresh_socket() {
         finished(&mut turn, "retried", "second answer").await;
         peer.join().unwrap();
     }
+}
+
+#[tokio::test]
+async fn subscription_retries_a_request_that_only_receives_pings() {
+    let (endpoint, peer) = server(|listener| {
+        let mut stalled = tungstenite::accept(accept(&listener)).unwrap();
+        receive(&mut stalled, false);
+        let pings = thread::spawn(move || {
+            while stalled.send(Message::Ping(Vec::new().into())).is_ok() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let mut fresh = tungstenite::accept(accept(&listener)).unwrap();
+        receive(&mut fresh, false);
+        success(&mut fresh, "fresh", "recovered");
+        pings.join().unwrap();
+    });
+    let mut session = stalling_session(&endpoint, Duration::from_millis(200)).await;
+    let mut turn = begin(&mut session, false).await;
+    finished(&mut turn, "fresh", "recovered").await;
+    peer.join().unwrap();
 }
 
 #[tokio::test]
