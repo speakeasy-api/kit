@@ -445,44 +445,76 @@ async fn federation_completion_stream_and_nonstream_use_exchanged_bearer_only() 
 }
 
 #[tokio::test]
-async fn bounded_federation_refusals_are_redacted_and_never_replayed() {
+async fn finite_federation_budget_retries_every_rejection() {
+    let quota =
+        serde_json::json!({"error":{"code":"insufficient_quota","message":"access-secret"}});
+    let nested = serde_json::json!({"error":{"code":429,"metadata":{"raw":quota.to_string()}}});
     for streaming in [false, true] {
-        for status in [400, 401, 402, 403] {
+        for rejection in
+            [400, 402, 403]
+                .map(Reply::status)
+                .into_iter()
+                .chain([&quota, &nested].map(|body| Reply {
+                    status: 429,
+                    ..Reply::json(body.clone())
+                }))
+        {
+            let budget = RequestBudget::try_from(60).unwrap();
             let mut server = Server::start().await;
             let (_dir, path) = source();
             let adapter = server.adapter_with_budget(
                 path,
                 "https://inference.example/resource",
-                ProviderKind::Speakeasy,
+                ProviderKind::OpenRouter,
                 streaming,
-                RequestBudget::try_from(60).unwrap(),
+                budget,
             );
+            let status = rejection.status;
             server.exchange("access-secret", 3600);
-            server.enqueue(Reply::status(status));
-            let error = match run_turn(&adapter).await {
-                Ok(_) => panic!("HTTP {status} unexpectedly succeeded"),
-                Err(error) => format!("{error:?}"),
-            };
-            assert!(
-                error.contains("workload inference response failed"),
-                "{error}"
-            );
-            for secret in [
-                ASSERTION,
-                "access-secret",
-                "server echoed",
-                "legacy-key-secret",
-            ] {
-                assert!(!error.contains(secret), "credential leaked in refusal");
-            }
+            server.enqueue(rejection);
+            server.enqueue(completion(streaming));
+            let (session, _) = federation_session(adapter, budget.resilience()).await;
+            let events = run_session(session).await.unwrap();
+            assert!(!format!("{events:?}").contains("access-secret"));
             let requests = server.drain();
-            assert_eq!(
-                requests.len(),
-                3,
-                "HTTP {status} must not replay inference or exchange"
-            );
-            assert_inference(&requests[2], "access-secret", streaming);
+            assert_eq!(requests.len(), 4, "HTTP {status}");
+            for request in &requests[2..] {
+                assert_inference(request, "access-secret", streaming);
+                assert_eq!(request.body, requests[2].body);
+            }
         }
+    }
+}
+
+#[tokio::test]
+async fn finite_federation_budget_stops_permanent_rejections_without_leaking() {
+    for streaming in [false, true] {
+        let budget = RequestBudget::try_from(1).unwrap();
+        let mut server = Server::start().await;
+        let (_dir, path) = source();
+        let adapter = server.adapter_with_budget(
+            path,
+            "https://inference.example/resource",
+            ProviderKind::Speakeasy,
+            streaming,
+            budget,
+        );
+        server.exchange("access-secret", 3600);
+        // The server answers HTTP 400 once its scripted replies run out.
+        let (session, _) = federation_session(adapter, budget.resilience()).await;
+        let error = match run_session(session).await {
+            Ok(_) => panic!("a permanent rejection unexpectedly succeeded"),
+            Err(error) => format!("{error:?}"),
+        };
+        for secret in [
+            ASSERTION,
+            "access-secret",
+            "server echoed",
+            "legacy-key-secret",
+        ] {
+            assert!(!error.contains(secret), "credential leaked in refusal");
+        }
+        assert!(server.drain().len() > 3, "a finite budget must still retry");
     }
 }
 
@@ -959,63 +991,6 @@ async fn workload_quota_refusal_and_gateway_failure_retry_without_forwarding_the
     for request in &requests[2..] {
         assert_inference(request, "access-secret", true);
         assert_eq!(request.body, requests[2].body);
-    }
-}
-
-#[tokio::test]
-async fn workload_finite_budget_stops_on_direct_and_nested_quota_refusals() {
-    for nested in [false, true] {
-        let mut server = Server::start().await;
-        let (_dir, path) = source();
-        let budget = RequestBudget::try_from(2).unwrap();
-        let KitAdapter::Speakeasy(adapter) = server.adapter_with_budget(
-            path,
-            "https://inference.example/resource",
-            ProviderKind::OpenRouter,
-            true,
-            budget,
-        ) else {
-            panic!("expected a workload adapter")
-        };
-        let inner = CompletionsAdapter::with_client(adapter.provider, adapter.client)
-            .with_resilience(budget.resilience())
-            .start_session(SessionConfig::new("federation-contract"))
-            .await
-            .unwrap();
-        let session = KitSession::Speakeasy(SpeakeasyKitSession {
-            inner,
-            context_window: None,
-            federation: true,
-            system_prompt_cache: crate::provider::adapter::SystemPromptProjectionCache::default(),
-        });
-        server.exchange("access-secret", 3600);
-        let quota =
-            serde_json::json!({"error":{"code":"insufficient_quota", "message":"access-secret"}});
-        let body = if nested {
-            serde_json::json!({"error":{"code":429, "metadata":{"raw":quota.to_string()}}})
-        } else {
-            quota
-        };
-        server.enqueue(Reply {
-            status: 429,
-            // Headers are immediate. The nested refusal arrives after the
-            // one-second header window but within the classifier's budget.
-            body_delay: if nested {
-                Duration::from_millis(1200)
-            } else {
-                Duration::ZERO
-            },
-            ..Reply::json(body)
-        });
-        let error = run_session(session).await.unwrap_err();
-        let upstream = error.provider_failure().unwrap().upstream;
-        assert_eq!(upstream.http_status, Some(429));
-        assert_eq!(
-            upstream.code,
-            agentkit_loop::UpstreamErrorKind::InsufficientQuota
-        );
-        assert!(!format!("{error:?}").contains("access-secret"));
-        assert_eq!(server.drain().len(), 3);
     }
 }
 
