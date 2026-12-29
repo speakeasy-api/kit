@@ -641,6 +641,9 @@ fn options_with_interactive_ids(
         Harness::new("kit", env!("CARGO_PKG_VERSION")),
         capabilities,
     );
+    // AHP binds binary tool results before applying hook content selections.
+    // Every managed image must fit when replayed on a later model request.
+    options.max_body_bytes = crate::managed_files::MAX_FILE_BYTES as usize;
     options.backend.inherit_environment = true;
     options.backend.auth_provider = Some(Arc::new(auth::providers(
         credential_storage.clone(),

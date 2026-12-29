@@ -17,7 +17,7 @@ use wav::AudioMetadata;
 mod audio;
 mod wav;
 
-const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 8192;
 const MAX_DIMENSION: u32 = 8192;
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
