@@ -903,7 +903,7 @@ const WORKING_GUIDANCE: &str = concat!(
     "When they finish, integrate their modules and test the whole. ",
     "Do small or tightly coupled changes alone. ",
     "A subagent starts subagents of its own only when its assignment asks for them. ",
-    "Explicit instructions about delegation override these defaults. ",
+    "Explicit instructions about subagents override these defaults. ",
     "Match the checking to the change: for a small edit or lookup, do it and confirm the result once in the same program, then finish. ",
     "Do not work it out a second way. ",
     "For larger work, once the feature and its tests pass, do one broad audit in a single script covering the riskiest interactions and, for every part including those subagents wrote, its boundary and invalid inputs. ",
