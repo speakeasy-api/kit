@@ -224,7 +224,7 @@ Kit remains the orchestrator while a bounded task runs in the harness or model b
 
 The example below assumes the `[acp.claude]` profile, `designer` model alias, and adapter login shown in [Configuration](#configuration).
 
-A subagent is a Runlet value with an `id`, `output`, and `generation`. Use `prompt` to continue the session. Use `fork` to create a branch; it is off by default, so run `kit config set fork_subagents true` first. Use `subagents({})` to list active subagents. Use `close` to stop a subagent. Kit rejects a stale generation. This check prevents two continuations from updating one session at the same time.
+A subagent is a Runlet value with an `id`, `output`, and `generation`. Use `prompt` to continue the session. Use `fork` to create a branch; it is off by default, so run `kit config set fork_subagents true` and restart Kit first. Use `subagents({})` to list active subagents. Use `close` to stop a subagent. Kit rejects a stale generation. This check prevents two continuations from updating one session at the same time.
 
 ```text
 design = subagent({
