@@ -1136,6 +1136,7 @@ impl OpenAiSubscriptionAdapter {
                 self.config.model.clone(),
                 authentication,
                 resilience,
+                PROGRESS_TIMEOUT,
                 effort,
             );
             let (inner, pending_hint) = self.start_responses(config, session, purpose).await?;
@@ -1196,8 +1197,14 @@ impl OpenAiSubscriptionAdapter {
                 binding: binding.clone(),
                 timeout: auth_timeout(&resilience),
             }));
-        let config =
-            subscription_responses_config(ENDPOINT, model, authentication, resilience, effort);
+        let config = subscription_responses_config(
+            ENDPOINT,
+            model,
+            authentication,
+            resilience,
+            PROGRESS_TIMEOUT,
+            effort,
+        );
         let (inner, pending_hint) = self.start_responses(config, session, purpose).await?;
         Ok(OpenAiSubscriptionSession {
             inner,
@@ -1215,17 +1222,24 @@ impl OpenAiSubscriptionAdapter {
     }
 }
 
+// Pings keep a stalled request's socket alive, so the idle timeout never fires. This limit
+// ignores the request budget: a healthy model may reason quietly for longer than the
+// shortened idle timeout of a small budget, and the budget still ends the request.
+const PROGRESS_TIMEOUT: Duration = Duration::from_secs(300);
+
 // Keep subscription transport policy private; other providers retain their defaults.
 fn subscription_responses_config(
     endpoint: &str,
     model: String,
     authentication: Authentication,
     resilience: ResilienceConfig,
+    progress_timeout: Duration,
     reasoning_effort: Option<ReasoningEffort>,
 ) -> OpenAIResponsesConfig {
     let mut config = OpenAIResponsesConfig::chatgpt_private(model, authentication)
         .with_endpoint(endpoint)
         .with_transport(OpenAIResponsesTransport::Auto)
+        .with_progress_timeouts(Some(progress_timeout), Some(progress_timeout))
         .with_websocket_no_proxy(true)
         .with_originator("kit")
         .with_user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))
