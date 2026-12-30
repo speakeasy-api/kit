@@ -47,7 +47,6 @@ fn runtime_is_rooted_and_exposes_only_compose() {
         "edit",
         "subagent",
         "prompt",
-        "fork",
         "subagents",
         "close",
         "a2a",
@@ -195,6 +194,8 @@ async fn subagent_selects_an_advertised_acp_model() {
     let runtime =
         kit::Runtime::with_acp_harnesses(runtime, harnesses, "acp.review".into()).unwrap();
 
+    let runtime = kit::Runtime::with_fork_subagents(runtime, true).unwrap();
+
     let outcome = execute_compose(
         &runtime,
         r#"child = subagent({ harness: "acp.review", model: "review", prompt: "MOCK_SELECTED_MODEL" })
@@ -288,12 +289,13 @@ fn config_options_runtime(
         },
     )]))
     .unwrap();
-    kit::Runtime::with_acp_harnesses(
+    let runtime = kit::Runtime::with_acp_harnesses(
         kit::Runtime::new(directory, "gpt-5.4").unwrap(),
         harnesses,
         "acp.review".into(),
     )
-    .unwrap()
+    .unwrap();
+    kit::Runtime::with_fork_subagents(runtime, true).unwrap()
 }
 
 fn latest_config_values(handle: &serde_json::Value) -> serde_json::Value {

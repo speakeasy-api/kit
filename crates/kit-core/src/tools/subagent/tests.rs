@@ -308,7 +308,7 @@ fn model_inputs_prefer_optional_subagent_names() {
     );
     let directory = tempfile::tempdir().unwrap();
     let manager = manager_with_generic_harness(directory.path(), Vec::new());
-    let subagent = SubagentTool::new(manager.clone(), 1);
+    let subagent = SubagentTool::new(manager.clone(), 1, true);
     let fork = ForkTool::new(manager, 1);
     let cwd = &subagent.spec.input_schema["properties"]["cwd"];
     assert_eq!(cwd["type"], "string");

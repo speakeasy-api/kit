@@ -2103,9 +2103,26 @@ async fn exact_mcp_name_cannot_bypass_the_tool_meta_dispatch() {
 }
 
 #[test]
+fn fork_is_offered_only_when_enabled() {
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
+    for depth in [0, 1] {
+        let compose = runtime.compose(depth);
+        assert!(ToolSource::get(&compose, &ToolName::new("fork")).is_none());
+        let subagent = ToolSource::get(&compose, &ToolName::new("subagent")).unwrap();
+        let description = subagent.current_spec().unwrap().description.clone();
+        assert!(!description.to_lowercase().contains("fork"));
+        assert!(description.contains("Delegate work that can proceed in parallel"));
+    }
+    let runtime = Runtime::with_fork_subagents(runtime, true).unwrap();
+    assert!(ToolSource::get(&runtime.compose(0), &ToolName::new("fork")).is_some());
+}
+
+#[test]
 fn delegation_tools_are_identical_at_every_depth() {
     let root = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
+    let runtime = Runtime::with_fork_subagents(runtime, true).unwrap();
     let describe = |depth, name| {
         ToolSource::get(&runtime.compose(depth), &ToolName::new(name))
             .unwrap()

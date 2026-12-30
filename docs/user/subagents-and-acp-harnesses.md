@@ -2,7 +2,7 @@
 
 Delegate independent tasks to subagents while keeping the main conversation focused on coordination and results. Kit supports Kit, Claude Code, Codex, Cursor, and other compatible harnesses through the [Agent Client Protocol (ACP)](https://agentclientprotocol.com/get-started/introduction).
 
-A subagent is a reusable Runlet value, not a detached background task: start it with `subagent`, continue the same session with `prompt`, branch its completed context with `fork`, list retained handles with `subagents({})`, or terminate one with `close`.
+A subagent is a reusable Runlet value, not a detached background task: start it with `subagent`, continue the same session with `prompt`, branch its completed context with `fork` when [enabled](#start-prompt-and-fork-a-reusable-subagent), list retained handles with `subagents({})`, or terminate one with `close`.
 
 ## Prompt content and file context
 
@@ -67,6 +67,8 @@ When a child reports `auth_required`, Kit reports the advertised authentication 
 Kit does not perform this login. You can start Kit before authenticating the adapter; authentication only needs to finish before the subagent starts.
 
 ## Start, prompt, and fork a reusable subagent
+
+`fork` is off by default. To offer it to the agent, [enable subagent forks](getting-started-and-configuration.md#enable-subagent-forks) and restart Kit.
 
 Use the object form of the hidden tools inside `compose`:
 

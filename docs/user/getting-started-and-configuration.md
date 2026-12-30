@@ -340,6 +340,22 @@ To restore the default, remove the setting and restart Kit:
 kit config unset ask_user
 ```
 
+### Enable subagent forks
+
+By default, Kit's agent starts subagents with a fresh conversation. To also offer the
+`fork` tool, set the top-level `fork_subagents` boolean to `true`:
+
+```sh
+kit config set fork_subagents true
+```
+
+Restart the running Kit process to apply the setting. A fork starts from a copy of an
+existing conversation, so every request it makes also sends that history. This
+can use many more input tokens than a fresh subagent in a long session. See
+[Start, prompt, and fork a reusable subagent](subagents-and-acp-harnesses.md#start-prompt-and-fork-a-reusable-subagent).
+
+This setting does not affect session forks, such as `kit tui --fork` or `/fork`.
+
 ### Configuration example
 
 A representative configuration is:
@@ -350,6 +366,7 @@ provider = "openai-subscription" # or "openrouter" or "speakeasy"
 model = "gpt-5.4"
 reasoning_effort = "medium" # choose a level listed by /effort
 a2a = "127.0.0.1:7331"
+fork_subagents = false # true also offers the fork tool
 capture_error_spans = false # optional local context in fatal error logs
 skill_poll_interval_seconds = 60 # 0 disables live catalog updates
 otel_endpoint = "http://localhost:4317"
@@ -494,6 +511,7 @@ The main built-in defaults are:
 | `credential_store` | `memory` |
 | `serve`/`tui` A2A address | an available loopback port |
 | subagent harness | `acp.kit` |
+| `fork_subagents` | `false` |
 
 For example, with `model = "gpt-5.4"` in TOML, `kit prompt --model anthropic/claude-sonnet-4 ...` uses the CLI model. Omitting both CLI and TOML model selections uses `gpt-5.4`. The same CLI-over-TOML rule applies to `reasoning_effort` on `serve`, `acp`, `prompt`, and `tui`. Use `--reasoning-effort auto` to allow mode hints or `--reasoning-effort default` to suppress them and leave the provider request effort unset. This preserves provider defaults, including `OPENROUTER_REASONING_EFFORT`. Environment variables used by a provider supply credentials or provider adapter settings; they do not change CLI-over-TOML precedence.
 
