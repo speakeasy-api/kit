@@ -67,18 +67,15 @@ async fn configured_session(
     max_retries: usize,
     session: SessionConfig,
 ) -> OpenAiSubscriptionSession {
-    session_with_idle_timeout(endpoint, max_retries, session, WAIT).await
+    session_with_timeouts(endpoint, max_retries, session, WAIT, WAIT).await
 }
 
-async fn stalling_session(endpoint: &str, idle: Duration) -> OpenAiSubscriptionSession {
-    session_with_idle_timeout(endpoint, 1, SessionConfig::new("session"), idle).await
-}
-
-async fn session_with_idle_timeout(
+async fn session_with_timeouts(
     endpoint: &str,
     max_retries: usize,
     session: SessionConfig,
     idle: Duration,
+    progress: Duration,
 ) -> OpenAiSubscriptionSession {
     // Exercise Kit's real transport selection and request policy; override only
     // the destination, dummy authentication, and bounded test timeouts.
@@ -102,6 +99,7 @@ async fn session_with_idle_timeout(
             initial_backoff: Duration::ZERO,
             max_backoff: Duration::ZERO,
         },
+        progress,
         Some(ReasoningEffort::High),
     );
     let adapter = OpenAIResponsesAdapter::new(config).unwrap();
@@ -1066,24 +1064,58 @@ async fn subscription_retries_uncorrelated_overload_on_fresh_socket() {
     }
 }
 
+/// Sends pings until the peer hangs up, or until `limit`. Returns whether the peer hung up.
+fn ping_until_closed(socket: &mut Socket, limit: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        // Read each pong: closing a socket with unread data resets it and can lose the answer.
+        let ping = socket.send(Message::Ping(Vec::new().into()));
+        if ping.and_then(|()| socket.read()).is_err() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
 #[tokio::test]
 async fn subscription_retries_a_request_that_only_receives_pings() {
     let (endpoint, peer) = server(|listener| {
         let mut stalled = tungstenite::accept(accept(&listener)).unwrap();
         receive(&mut stalled, false);
-        let pings = thread::spawn(move || {
-            while stalled.send(Message::Ping(Vec::new().into())).is_ok() {
-                thread::sleep(Duration::from_millis(20));
-            }
-        });
+        // Shorter than the idle timeout, so only the progress limit can close this socket.
+        let pings = thread::spawn(move || ping_until_closed(&mut stalled, WAIT / 2));
         let mut fresh = tungstenite::accept(accept(&listener)).unwrap();
         receive(&mut fresh, false);
         success(&mut fresh, "fresh", "recovered");
-        pings.join().unwrap();
+        assert!(pings.join().unwrap(), "the stalled socket stayed open");
     });
-    let mut session = stalling_session(&endpoint, Duration::from_millis(200)).await;
+    let mut session = session_with_timeouts(
+        &endpoint,
+        1,
+        SessionConfig::new("session"),
+        WAIT,
+        Duration::from_millis(200),
+    )
+    .await;
     let mut turn = begin(&mut session, false).await;
     finished(&mut turn, "fresh", "recovered").await;
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn subscription_keeps_a_quiet_request_past_the_idle_timeout_while_pings_arrive() {
+    let idle = Duration::from_secs(1);
+    let (endpoint, peer) = server(move |listener| {
+        let mut quiet = tungstenite::accept(accept(&listener)).unwrap();
+        receive(&mut quiet, false);
+        assert!(!ping_until_closed(&mut quiet, idle * 3 / 2));
+        success(&mut quiet, "quiet", "answered");
+    });
+    let session = SessionConfig::new("session");
+    let mut session = session_with_timeouts(&endpoint, 0, session, idle, WAIT).await;
+    let mut turn = begin(&mut session, false).await;
+    finished(&mut turn, "quiet", "answered").await;
     peer.join().unwrap();
 }
 
@@ -1153,6 +1185,7 @@ async fn retry_session(
         "gpt-5.4".into(),
         authentication,
         subscription_resilience(),
+        PROGRESS_TIMEOUT,
         Some(ReasoningEffort::High),
     )
     .with_transport(transport);
