@@ -384,21 +384,80 @@ fn tool_replay_update(part: &Part) -> Option<SessionUpdate> {
             agentkit_acp::ToolCallId::new(result.call_id.to_string()),
             ToolCallUpdateFields::new()
                 .status(status)
-                .raw_output(tool_output_raw(&result.output)),
+                .raw_output(agentkit_acp::tool_output_raw(&result.output))
+                .content(replay_tool_media(&result.output)),
         ),
     ))
 }
 
-pub(super) fn tool_output_raw(output: &ToolOutput) -> Option<serde_json::Value> {
-    match output {
-        ToolOutput::Text(text) => Some(Value::Object(Map::from_iter([(
-            "text".into(),
-            Value::from(text.clone()),
-        )]))),
-        ToolOutput::Structured(value) => Some(value.clone()),
-        ToolOutput::Parts(parts) => serde_json::to_value(parts).ok(),
-        ToolOutput::Files(files) => serde_json::to_value(files).ok(),
+// AgentKit's acp-media:N references use source positions, before unsupported
+// or structured parts are filtered from the visible content.
+fn replay_media_meta(index: usize, part: &Part) -> Option<Map<String, Value>> {
+    matches!(part, Part::Media(_)).then(|| {
+        Map::from_iter([(
+            "kit/mediaUri".into(),
+            Value::String(format!("acp-media:{index}")),
+        )])
+    })
+}
+
+// V1 previously sent raw output only. Add visible content for payloads that
+// AgentKit moves out of rawOutput. Bare MCP text may already be base64.
+fn projected_media(part: &Part) -> bool {
+    let Part::Media(media) = part else {
+        return false;
+    };
+    match &media.data {
+        DataRef::InlineBytes(_) => true,
+        DataRef::InlineText(text) => text
+            .strip_prefix("data:")
+            .and_then(|url| url.split_once(','))
+            .is_some_and(|(header, data)| {
+                header.split(';').any(|s| s.eq_ignore_ascii_case("base64"))
+                    && !text.contains('#')
+                    && !data.contains('%')
+            }),
+        DataRef::Uri(_) | DataRef::Handle(_) => false,
     }
+}
+
+fn replay_link(part: &Part) -> bool {
+    let data = match part {
+        Part::Media(media) => &media.data,
+        Part::File(file) => &file.data,
+        _ => return false,
+    };
+    match data {
+        DataRef::Handle(_) => true,
+        DataRef::Uri(uri) => !uri
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")),
+        DataRef::InlineText(_) | DataRef::InlineBytes(_) => false,
+    }
+}
+
+fn replay_tool_media(output: &ToolOutput) -> Option<Vec<agentkit_acp::ToolCallContent>> {
+    let ToolOutput::Parts(parts) = output else {
+        return None;
+    };
+    if !parts.iter().any(projected_media) {
+        return None;
+    }
+    Some(
+        parts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, part)| {
+                if !matches!(part, Part::Text(_)) && !projected_media(part) && !replay_link(part) {
+                    return None;
+                }
+                let block = user_replay_content(part)?.content;
+                Some(agentkit_acp::ToolCallContent::Content(
+                    agentkit_acp::Content::new(block).meta(replay_media_meta(index, part)),
+                ))
+            })
+            .collect(),
+    )
 }
 
 fn media_replay_content(media: &MediaPart) -> ContentBlock {
@@ -7006,6 +7065,87 @@ pub(super) mod tests {
             chunk.content,
             ContentBlock::Image(image) if image.data == "AQID"
         ));
+    }
+
+    #[test]
+    fn replay_keeps_tool_labels_and_links_images_to_raw_metadata() {
+        let mut image = MediaPart::new(
+            Modality::Image,
+            "image/png",
+            DataRef::inline_bytes([1, 2, 3]),
+        );
+        image.metadata.insert("name".into(), json!("first"));
+        let result = Part::ToolResult(ToolResultPart::success(
+            "call",
+            ToolOutput::parts(vec![
+                Part::structured(json!({"count": 2})),
+                Part::text("[0]"),
+                Part::Media(image),
+                Part::text("[1]"),
+                Part::media(
+                    Modality::Image,
+                    "image/png",
+                    DataRef::inline_text("data:image/png;base64,BAUG"),
+                ),
+            ]),
+        ));
+        let Some(SessionUpdate::ToolCallUpdate(update)) = tool_replay_update(&result) else {
+            panic!("expected tool output");
+        };
+        let update = serde_json::to_value(update).unwrap();
+        let content = update["content"].as_array().unwrap();
+        assert_eq!(content.len(), 4);
+        assert_eq!(content[0]["content"]["text"], "[0]");
+        assert_eq!(content[1]["content"]["data"], "AQID");
+        assert_eq!(content[2]["content"]["text"], "[1]");
+        assert_eq!(content[3]["content"]["data"], "BAUG");
+        for (block, part) in [(1, 2), (3, 4)] {
+            let reference = &content[block]["_meta"]["kit/mediaUri"];
+            assert_eq!(reference, &json!(format!("acp-media:{part}")));
+            assert_eq!(
+                reference,
+                &update["rawOutput"][part]["Media"]["data"]["Uri"]
+            );
+        }
+    }
+
+    #[test]
+    fn v1_mixed_tool_replay_preserves_links_without_repeating_data_uris() {
+        let image = |data| Part::media(Modality::Image, "image/png", data);
+        let output = ToolOutput::parts(vec![
+            image(DataRef::inline_bytes([1, 2, 3])),
+            image(DataRef::uri("https://example.com/image.png")),
+            image(DataRef::uri("data:image/png;base64,BAUG")),
+            image(DataRef::Handle(agentkit_core::ArtifactId::new("image"))),
+            Part::file(DataRef::uri("file:///tmp/notes.txt")),
+        ]);
+        let blocks = serde_json::to_value(replay_tool_media(&output)).unwrap();
+        assert_eq!(blocks.as_array().unwrap().len(), 4);
+        assert_eq!(blocks[0]["content"]["data"], "AQID");
+        assert_eq!(blocks[1]["content"]["uri"], "https://example.com/image.png");
+        assert_eq!(blocks[2]["content"]["uri"], "artifact://image");
+        assert_eq!(blocks[3]["content"]["uri"], "file:///tmp/notes.txt");
+    }
+
+    #[test]
+    fn v1_replay_keeps_ambiguous_base64_and_data_uris_only_in_raw_output() {
+        let parts = vec![
+            Part::media(Modality::Image, "image/png", DataRef::inline_text("AQID")),
+            Part::media(
+                Modality::Audio,
+                "audio/wav",
+                DataRef::uri("data:audio/wav;base64,BAUG"),
+            ),
+        ];
+        let result = Part::ToolResult(ToolResultPart::success(
+            "call",
+            ToolOutput::parts(parts.clone()),
+        ));
+        let Some(SessionUpdate::ToolCallUpdate(update)) = tool_replay_update(&result) else {
+            panic!("expected tool output");
+        };
+        assert_eq!(update.fields.raw_output, Some(json!(parts)));
+        assert!(update.fields.content.is_none());
     }
 
     #[test]

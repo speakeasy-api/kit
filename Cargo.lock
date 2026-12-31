@@ -102,9 +102,9 @@ dependencies = [
 
 [[package]]
 name = "agentkit-acp"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba8c2b0b57a2a3c391e38b7f4fb236d3680c6dc2e6a6e177ec3b09617429932f"
+checksum = "eaae7c1e63cb7247bf26bb0f9a48bf08aed97908dbdecb3d50431540bc95b23a"
 dependencies = [
  "agentkit-acp-sdk",
  "agentkit-core",
