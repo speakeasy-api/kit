@@ -4523,7 +4523,7 @@ fn transcript_replay(
                                 result.call_id.to_string(),
                             ))
                             .status(status)
-                            .raw_output(super::tool_output_raw(&result.output))
+                            .raw_output(agentkit_acp::tool_output_raw(&result.output))
                             .content(replay_tool_output_content(&result.output)),
                         ));
                     }
@@ -11783,6 +11783,43 @@ for line in sys.stdin:
                 if matches!(&message.content, MaybeUndefined::Value(content)
                     if matches!(content.as_slice(), [wire::ContentBlock::Text(text)] if text.text == "the build passed"))
         ));
+    }
+
+    #[test]
+    fn replay_delivers_five_inline_images_in_one_bounded_tool_update() {
+        // At three MiB each, emitting both byte arrays and base64 exceeds 64 MiB.
+        let parts = (251..=255)
+            .map(|byte| {
+                Part::media(
+                    Modality::Image,
+                    "image/png",
+                    DataRef::inline_bytes(vec![byte; 3 * 1024 * 1024]),
+                )
+            })
+            .collect();
+        let item = Item::new(
+            ItemKind::Tool,
+            vec![Part::ToolResult(agentkit_core::ToolResultPart::success(
+                "images",
+                ToolOutput::Parts(parts),
+            ))],
+        );
+        let replay = transcript_replay(&wire::SessionId::new("saved"), &[item]);
+        let [notification] = replay.as_slice() else {
+            panic!("expected one tool update");
+        };
+        let frame = serde_json::to_vec(notification).unwrap();
+        assert!(frame.len() < 64 * 1024 * 1024);
+        let json: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+        let images = json["update"]["content"].as_array().unwrap();
+        assert_eq!(images.len(), 5);
+        for image in images {
+            assert_eq!(image["content"]["type"], "image");
+            assert_eq!(
+                image["content"]["data"].as_str().unwrap().len(),
+                4 * 1024 * 1024
+            );
+        }
     }
 
     #[test]

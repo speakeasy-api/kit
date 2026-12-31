@@ -384,21 +384,28 @@ fn tool_replay_update(part: &Part) -> Option<SessionUpdate> {
             agentkit_acp::ToolCallId::new(result.call_id.to_string()),
             ToolCallUpdateFields::new()
                 .status(status)
-                .raw_output(tool_output_raw(&result.output)),
+                .raw_output(agentkit_acp::tool_output_raw(&result.output))
+                .content(replay_tool_media(&result.output)),
         ),
     ))
 }
 
-pub(super) fn tool_output_raw(output: &ToolOutput) -> Option<serde_json::Value> {
-    match output {
-        ToolOutput::Text(text) => Some(Value::Object(Map::from_iter([(
-            "text".into(),
-            Value::from(text.clone()),
-        )]))),
-        ToolOutput::Structured(value) => Some(value.clone()),
-        ToolOutput::Parts(parts) => serde_json::to_value(parts).ok(),
-        ToolOutput::Files(files) => serde_json::to_value(files).ok(),
-    }
+fn replay_tool_media(output: &ToolOutput) -> Option<Vec<agentkit_acp::ToolCallContent>> {
+    let ToolOutput::Parts(parts) = output else {
+        return None;
+    };
+    let content: Vec<_> = parts
+        .iter()
+        .filter_map(|part| {
+            let Part::Media(media) = part else {
+                return None;
+            };
+            Some(agentkit_acp::ToolCallContent::Content(
+                agentkit_acp::Content::new(media_replay_content(media)),
+            ))
+        })
+        .collect();
+    (!content.is_empty()).then_some(content)
 }
 
 fn media_replay_content(media: &MediaPart) -> ContentBlock {
@@ -7006,6 +7013,29 @@ pub(super) mod tests {
             chunk.content,
             ContentBlock::Image(image) if image.data == "AQID"
         ));
+    }
+
+    #[test]
+    fn replay_keeps_inline_tool_images_in_content_and_metadata_in_raw_output() {
+        let metadata = Part::structured(json!({"count": 1}));
+        let result = Part::ToolResult(ToolResultPart::success(
+            "call",
+            ToolOutput::parts(vec![
+                metadata.clone(),
+                Part::media(
+                    Modality::Image,
+                    "image/png",
+                    DataRef::inline_bytes([1, 2, 3]),
+                ),
+            ]),
+        ));
+        let Some(SessionUpdate::ToolCallUpdate(update)) = tool_replay_update(&result) else {
+            panic!("expected tool output");
+        };
+        assert_eq!(update.fields.raw_output, Some(json!([metadata])));
+        assert!(matches!(update.fields.content.as_deref(),
+            Some([agentkit_acp::ToolCallContent::Content(block)])
+                if matches!(&block.content, ContentBlock::Image(image) if image.data == "AQID")));
     }
 
     #[test]
