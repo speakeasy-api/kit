@@ -390,22 +390,59 @@ fn tool_replay_update(part: &Part) -> Option<SessionUpdate> {
     ))
 }
 
+// AgentKit's acp-media:N references use source positions, before unsupported
+// or structured parts are filtered from the visible content.
+fn replay_media_meta(index: usize, part: &Part) -> Option<Map<String, Value>> {
+    matches!(part, Part::Media(_)).then(|| {
+        Map::from_iter([(
+            "kit/mediaUri".into(),
+            Value::String(format!("acp-media:{index}")),
+        )])
+    })
+}
+
+// V1 previously sent raw output only. Add visible content for payloads that
+// AgentKit moves out of rawOutput. Bare MCP text may already be base64.
+fn projected_media(part: &Part) -> bool {
+    let Part::Media(media) = part else {
+        return false;
+    };
+    match &media.data {
+        DataRef::InlineBytes(_) => true,
+        DataRef::InlineText(text) => text
+            .strip_prefix("data:")
+            .and_then(|url| url.split_once(','))
+            .is_some_and(|(header, data)| {
+                header.split(';').any(|s| s.eq_ignore_ascii_case("base64"))
+                    && !text.contains('#')
+                    && !data.contains('%')
+            }),
+        DataRef::Uri(_) | DataRef::Handle(_) => false,
+    }
+}
+
 fn replay_tool_media(output: &ToolOutput) -> Option<Vec<agentkit_acp::ToolCallContent>> {
     let ToolOutput::Parts(parts) = output else {
         return None;
     };
-    let content: Vec<_> = parts
-        .iter()
-        .filter_map(|part| {
-            let Part::Media(media) = part else {
-                return None;
-            };
-            Some(agentkit_acp::ToolCallContent::Content(
-                agentkit_acp::Content::new(media_replay_content(media)),
-            ))
-        })
-        .collect();
-    (!content.is_empty()).then_some(content)
+    if !parts.iter().any(projected_media) {
+        return None;
+    }
+    Some(
+        parts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, part)| {
+                if !matches!(part, Part::Text(_)) && !projected_media(part) {
+                    return None;
+                }
+                let block = user_replay_content(part)?.content;
+                Some(agentkit_acp::ToolCallContent::Content(
+                    agentkit_acp::Content::new(block).meta(replay_media_meta(index, part)),
+                ))
+            })
+            .collect(),
+    )
 }
 
 fn media_replay_content(media: &MediaPart) -> ContentBlock {
@@ -7016,26 +7053,66 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn replay_keeps_inline_tool_images_in_content_and_metadata_in_raw_output() {
-        let metadata = Part::structured(json!({"count": 1}));
+    fn replay_keeps_tool_labels_and_links_images_to_raw_metadata() {
+        let mut image = MediaPart::new(
+            Modality::Image,
+            "image/png",
+            DataRef::inline_bytes([1, 2, 3]),
+        );
+        image.metadata.insert("name".into(), json!("first"));
         let result = Part::ToolResult(ToolResultPart::success(
             "call",
             ToolOutput::parts(vec![
-                metadata.clone(),
+                Part::structured(json!({"count": 2})),
+                Part::text("[0]"),
+                Part::Media(image),
+                Part::text("[1]"),
                 Part::media(
                     Modality::Image,
                     "image/png",
-                    DataRef::inline_bytes([1, 2, 3]),
+                    DataRef::inline_text("data:image/png;base64,BAUG"),
                 ),
             ]),
         ));
         let Some(SessionUpdate::ToolCallUpdate(update)) = tool_replay_update(&result) else {
             panic!("expected tool output");
         };
-        assert_eq!(update.fields.raw_output, Some(json!([metadata])));
-        assert!(matches!(update.fields.content.as_deref(),
-            Some([agentkit_acp::ToolCallContent::Content(block)])
-                if matches!(&block.content, ContentBlock::Image(image) if image.data == "AQID")));
+        let update = serde_json::to_value(update).unwrap();
+        let content = update["content"].as_array().unwrap();
+        assert_eq!(content.len(), 4);
+        assert_eq!(content[0]["content"]["text"], "[0]");
+        assert_eq!(content[1]["content"]["data"], "AQID");
+        assert_eq!(content[2]["content"]["text"], "[1]");
+        assert_eq!(content[3]["content"]["data"], "BAUG");
+        for (block, part) in [(1, 2), (3, 4)] {
+            let reference = &content[block]["_meta"]["kit/mediaUri"];
+            assert_eq!(reference, &json!(format!("acp-media:{part}")));
+            assert_eq!(
+                reference,
+                &update["rawOutput"][part]["Media"]["data"]["Uri"]
+            );
+        }
+    }
+
+    #[test]
+    fn v1_replay_keeps_ambiguous_base64_and_data_uris_only_in_raw_output() {
+        let parts = vec![
+            Part::media(Modality::Image, "image/png", DataRef::inline_text("AQID")),
+            Part::media(
+                Modality::Audio,
+                "audio/wav",
+                DataRef::uri("data:audio/wav;base64,BAUG"),
+            ),
+        ];
+        let result = Part::ToolResult(ToolResultPart::success(
+            "call",
+            ToolOutput::parts(parts.clone()),
+        ));
+        let Some(SessionUpdate::ToolCallUpdate(update)) = tool_replay_update(&result) else {
+            panic!("expected tool output");
+        };
+        assert_eq!(update.fields.raw_output, Some(json!(parts)));
+        assert!(update.fields.content.is_none());
     }
 
     #[test]

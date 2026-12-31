@@ -4636,7 +4636,18 @@ fn replay_tool_output_content(output: &ToolOutput) -> Option<Vec<wire::ToolCallC
         ToolOutput::Structured(value) => vec![wire::ContentBlock::Text(wire::TextContent::new(
             value.to_string(),
         ))],
-        ToolOutput::Parts(parts) => parts.iter().filter_map(replay_content).collect(),
+        ToolOutput::Parts(parts) => {
+            let content: Vec<_> = parts
+                .iter()
+                .enumerate()
+                .filter_map(|(index, part)| {
+                    let block = wire::Content::new(replay_content(part)?)
+                        .meta(super::replay_media_meta(index, part));
+                    Some(wire::ToolCallContent::Content(Box::new(block)))
+                })
+                .collect();
+            return (!content.is_empty()).then_some(content);
+        }
         ToolOutput::Files(files) => files
             .iter()
             .map(|file| wire::ContentBlock::Text(wire::TextContent::new(format!("{file:?}"))))
@@ -11783,6 +11794,29 @@ for line in sys.stdin:
                 if matches!(&message.content, MaybeUndefined::Value(content)
                     if matches!(content.as_slice(), [wire::ContentBlock::Text(text)] if text.text == "the build passed"))
         ));
+    }
+
+    #[test]
+    fn replay_media_references_use_original_part_indices() {
+        let mut image = agentkit_core::MediaPart::new(
+            Modality::Image,
+            "image/png",
+            DataRef::inline_bytes([1, 2, 3]),
+        );
+        image.metadata.insert("name".into(), json!("first"));
+        let output = ToolOutput::parts(vec![
+            Part::structured(json!({"count":2})),
+            Part::Media(image.clone()),
+            Part::text("caption"),
+            Part::Media(image),
+        ]);
+        let raw = agentkit_acp::tool_output_raw(&output).unwrap();
+        let blocks = serde_json::to_value(replay_tool_output_content(&output)).unwrap();
+        for (block, part) in [(0, 1), (2, 3)] {
+            let reference = &blocks[block]["_meta"]["kit/mediaUri"];
+            assert_eq!(reference, &json!(format!("acp-media:{part}")));
+            assert_eq!(reference, &raw[part]["Media"]["data"]["Uri"]);
+        }
     }
 
     #[test]
