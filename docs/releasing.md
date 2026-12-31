@@ -141,7 +141,8 @@ its only project file. Keep these limits on the publisher's access:
   `chat:write.public` or `im:write`, and the app's App Home Messages tab is off.
   It can then post only to channels it belongs to, not to public channels or
   users' direct messages.
-- The Slack MCP server exposes only posting and permalink retrieval.
+- The Slack MCP server must expose `platform_slack_send_message` with `channel_id`
+  and `text` arguments. Expose no other tools except optional permalink retrieval.
 - Releases run only from `main`.
 
 ### GitHub setup
@@ -175,33 +176,16 @@ falls back to another credential when a workload exchange fails.
 
 After the GitHub release and container images are published, `announce-release`
 runs the released CLI with only the approved message in its project directory.
-Kit posts that text verbatim to the configured Slack channel ID
-through MCP tools, checks the posted message returned by Slack, and retrieves its
-permalink. It does not search for the channel, so renaming it does not break the
-announcement destination.
-This exercises MCP discovery and tool calling, and workload
-identity authentication for both MCP and inference. The bot does not need
-channel-history access: the delivery session verifies the actual
-message, channel, timestamp, and formatting in the send response instead of
-fetching channel history. Verification is performed by the agent, not an
-independent Slack API assertion. The job fails if configuration is missing, an
-exchange is refused, Kit fails, or its final response is not a single Slack
-message permalink. The permalink is written to the job summary.
+Kit uses Speakeasy inference and the hosted Slack MCP server with workload
+identity. The prompt asks Kit to send the approved text once to the configured
+channel ID and stop, even if the result is unclear. Invite the bot to the
+channel and grant it `chat:write`.
 
-The MCP must expose posting with the actual posted message in its response and
-permalink retrieval. Invite the bot to the target channel and grant `chat:write`.
-The bot must be a channel member with this scope; MCP authentication and channel
-lookup can succeed even when posting would fail with `not_in_channel`.
-The announcement does not use channel lookup, message search, or channel-history
-tools. The final permalink must refer to the configured channel ID.
-
-If Kit exits successfully but returns an invalid permalink, the job logs up to
-8 KiB of its answer. A CLI failure stops the action before it exposes an answer.
-The job does not upload the MCP config, token files, or Kit session as an artifact.
-
-An announcement failure marks the workflow failed but does not roll back the
-already published release. Before rerunning the announcement job, check Slack:
-if posting succeeded but verification failed, a rerun can produce a duplicate.
+The workflow checks that the CLI runs, not that Slack received the message.
+When the CLI succeeds, the job logs up to 8 KiB of its answer for troubleshooting.
+A reported Slack error does not fail the job. Check the channel before rerunning
+a failed job to avoid posting twice. A failure does not roll back the published
+release.
 
 ## macOS signing and notarization
 
