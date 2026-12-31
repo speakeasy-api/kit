@@ -370,6 +370,7 @@ async fn reconcile(
     connection: &McpConnection,
     applied: &mut BTreeSet<String>,
     desired: &BTreeSet<String>,
+    status: &mut Option<watch::Receiver<McpSubscriptionStatus>>,
 ) -> Result<(), ToolError> {
     if let Some(McpSubscriptionStatus::Active { acknowledged, .. }) =
         connection.subscription_status().await
@@ -383,6 +384,11 @@ async fn reconcile(
             .await
             .map_err(unavailable)?
             .map_err(unavailable)?;
+        // Resource-only servers create the controller on the first successful
+        // subscribe. A terminal controller rejects adds, so it cannot reattach.
+        if status.is_none() {
+            *status = connection.subscription_changes().await;
+        }
         applied.insert(uri);
     }
     for uri in applied.difference(desired).cloned().collect::<Vec<_>>() {
@@ -497,7 +503,9 @@ async fn run(weak: Weak<Inner>, server: String, mut commands: mpsc::Receiver<Com
             .flat_map(|i| resources(&i.filter))
             .collect();
         let wire = if let Some(c) = &current {
-            retry = reconcile(c, &mut applied, &desired).await.is_err();
+            retry = reconcile(c, &mut applied, &desired, &mut status)
+                .await
+                .is_err();
             wire_filter(c, &applied).await
         } else {
             McpSubscriptionFilter::default()
@@ -558,7 +566,16 @@ async fn run(weak: Weak<Inner>, server: String, mut commands: mpsc::Receiver<Com
                     // Unexpected sender loss without an explicit terminal status.
                     status = None;
                 } else if !status_invalidates(&mut status, true) {
-                    // The next worker pass still refreshes acknowledgments.
+                    // Reconciliation can block behind SDK recovery. Publish the
+                    // loss of coverage now, without waking until the gap ends.
+                    if let Some(inner) = weak.upgrade() {
+                        update_acknowledgments(
+                            &McpRuntime { inner },
+                            &server,
+                            &interests,
+                            &McpSubscriptionFilter::default(),
+                        );
+                    }
                     continue;
                 }
                 if let Some(inner) = weak.upgrade() {
@@ -642,7 +659,12 @@ async fn run(weak: Weak<Inner>, server: String, mut commands: mpsc::Receiver<Com
                         .flat_map(|(_, interest)| resources(&interest.filter))
                         .chain(resources(&command.filter))
                         .collect();
-                    reconcile(c, &mut applied, &desired).await?;
+                    reconcile(c, &mut applied, &desired, &mut status).await?;
+                    // Consume only revisions preceding the response snapshot.
+                    // Later changes must reach the joining session too. Commit
+                    // the receiver position only if admission succeeds.
+                    let mut admitted_status = status.clone();
+                    let invalidate = status_invalidates(&mut admitted_status, false);
                     let wire = wire_filter(c, &applied).await;
                     let acknowledged = accepted(&wire, &command.filter);
                     let interest = Interest {
@@ -675,7 +697,8 @@ async fn run(weak: Weak<Inner>, server: String, mut commands: mpsc::Receiver<Com
                     // Sharing an existing URI does not replace the stream. Only
                     // invalidate prior interests if the SDK published a change.
                     update_acknowledgments(&runtime, &server, &latest, &wire);
-                    if status_invalidates(&mut status, false) {
+                    status = admitted_status;
+                    if invalidate {
                         for (session, interest) in &latest {
                             if *session != command.session {
                                 emit(&runtime, &server, session, interest);
@@ -1095,6 +1118,24 @@ mod tests {
     use agentkit_core::{SessionId, TurnId};
     use agentkit_tools_core::{AllowAllPermissions, OwnedToolContext};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn terminal_revision_after_admission_snapshot_remains_visible() {
+        let (tx, rx) = watch::channel(McpSubscriptionStatus::Active {
+            requested: McpSubscriptionFilter::default(),
+            acknowledged: McpSubscriptionFilter::default(),
+        });
+        let mut admitted = Some(rx);
+        assert!(!status_invalidates(&mut admitted, false));
+        tx.send_replace(McpSubscriptionStatus::Closed {
+            graceful: true,
+            error: None,
+        });
+        drop(tx);
+        admitted.as_mut().unwrap().changed().await.unwrap();
+        assert!(status_invalidates(&mut admitted, true));
+        assert!(admitted.is_none());
+    }
 
     #[test]
     fn coalesced_recovery_and_terminal_status_each_invalidate_once() {

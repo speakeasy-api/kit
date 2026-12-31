@@ -1544,6 +1544,33 @@ async fn resource_watch_sharing_and_reads_do_not_invalidate_existing_interest() 
 }
 
 #[tokio::test]
+async fn resource_watch_tracks_replacements_on_resource_only_servers() {
+    let peer = Peer::with_protocol(vec![], true).await;
+    peer.state.lock().await.capabilities = json!({"resources":{"subscribe":true}});
+    // There is no initial catalog stream for runtime() to wait for.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcp.json");
+    config(&path, &[("remote", &peer)]);
+    let runtime = connect(Some(&path), &[], false, CredentialStorage::Memory)
+        .await
+        .unwrap();
+    let mut first = runtime.subscribe("first".into()).unwrap();
+    let second = runtime.subscribe("second".into()).unwrap();
+    let tool = subscriptions::McpSubscriptionTool::new(runtime);
+    invoke_as(&tool, "first", message_watch()).await.unwrap();
+    invoke_as(&tool, "second", message_watch()).await.unwrap();
+    assert!(first.receiver.is_empty());
+    let mut other = message_watch();
+    other["notifications"]["resourceSubscriptions"] = json!(["test://other"]);
+    invoke_as(&tool, "second", other).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), first.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(second.receiver.is_empty());
+}
+
+#[tokio::test]
 async fn resource_watch_catches_up_after_recovery_not_during_backoff() {
     let peer = Peer::with_protocol(vec![], true).await;
     let dir = tempfile::tempdir().unwrap();
