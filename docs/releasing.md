@@ -141,7 +141,8 @@ its only project file. Keep these limits on the publisher's access:
   `chat:write.public` or `im:write`, and the app's App Home Messages tab is off.
   It can then post only to channels it belongs to, not to public channels or
   users' direct messages.
-- The Slack MCP server exposes only posting and permalink retrieval.
+- The Slack MCP server must expose `platform_slack_send_message` with `channel_id`
+  and `text` arguments. Expose no other tools except optional permalink retrieval.
 - Releases run only from `main`.
 
 ### GitHub setup
@@ -181,9 +182,10 @@ channel ID and stop, even if the result is unclear. Invite the bot to the
 channel and grant it `chat:write`.
 
 The workflow checks that the CLI runs, not that Slack received the message.
-It does not require a permalink or inspect the agent’s reply. Check the channel
-before rerunning a failed job to avoid posting twice. A failure does not roll
-back the published release.
+When the CLI succeeds, the job logs up to 8 KiB of its answer for troubleshooting.
+A reported Slack error does not fail the job. Check the channel before rerunning
+a failed job to avoid posting twice. A failure does not roll back the published
+release.
 
 ## macOS signing and notarization
 

@@ -700,6 +700,7 @@ jobs:
           fi
       - *verify-downloaded-cli
       - name: Post announcement with the released Kit CLI
+        id: kit
         uses: *run-kit
         env:
           SPEAKEASY_WORKLOAD_ISSUER: ${{ vars.SPEAKEASY_WORKLOAD_ISSUER }}
@@ -720,6 +721,16 @@ jobs:
             Never send test messages, retry, verify delivery, or fetch a permalink.
             If anything fails or is unclear, stop and report the error without credentials.
             Do not read MCP configuration or use a direct Slack API client.
+      - name: Log Kit’s response for troubleshooting
+        shell: bash
+        env:
+          ANSWER: ${{ steps.kit.outputs.response-file }}
+        run: |
+          # Treat the answer as untrusted text, never as workflow commands.
+          command_token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+          printf '::stop-commands::%s\n' "$command_token"
+          head -c 8192 "$ANSWER" | sed 's/^/Kit: /'
+          printf '\n::%s::\n' "$command_token"
 
   container-build:
     name: Build container images (${{ matrix.arch }}, ${{ matrix.family }})
