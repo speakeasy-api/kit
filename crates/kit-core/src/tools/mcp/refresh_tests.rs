@@ -24,6 +24,7 @@ struct PeerState {
     gates: VecDeque<(oneshot::Receiver<()>, oneshot::Sender<()>)>,
     modern: bool,
     listen_error: Option<i64>,
+    listen_gate: Option<oneshot::Receiver<()>>,
     capabilities: Value,
     listen_requests: usize,
     skills: SkillsFixture,
@@ -82,6 +83,7 @@ impl Peer {
             gates: VecDeque::new(),
             modern,
             listen_error: None,
+            listen_gate: None,
             capabilities: json!({"tools":{"listChanged":true},"resources":{"listChanged":true,"subscribe":true}}),
             listen_requests: 0,
             skills: SkillsFixture::default(),
@@ -358,11 +360,14 @@ async fn serve(
             json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":state.lock().await.capabilities.clone(),"ttlMs":0,"cacheScope":"private"})
         }
         "subscriptions/listen" => {
-            let error = {
+            let (error, gate) = {
                 let mut state = state.lock().await;
                 state.listen_requests += 1;
-                state.listen_error
+                (state.listen_error, state.listen_gate.take())
             };
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
             if let Some(code) = error {
                 response(
                     &mut stream,
@@ -382,6 +387,9 @@ async fn serve(
                 .unwrap();
             connected.notify_one();
             while let Ok(notification) = notifications.recv().await {
+                if notification == "disconnect" {
+                    return;
+                }
                 let mut notification: Value = serde_json::from_str(&notification).unwrap();
                 if notification["params"].is_null() {
                     notification["params"] = json!({});
@@ -1497,6 +1505,102 @@ async fn cancelled_resource_initialization_finishes_publication() {
         result["contents"][0]["text"],
         "Hello from the subscribed resource"
     );
+}
+
+fn message_watch() -> Value {
+    json!({"operation":"subscribe","server":"remote",
+        "notifications":{"resourceSubscriptions":["test://messages"]}})
+}
+
+#[tokio::test]
+async fn resource_watch_sharing_and_reads_do_not_invalidate_existing_interest() {
+    for modern in [true, false] {
+        let peer = Peer::with_protocol(vec![], modern).await;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime(&dir.path().join("mcp.json"), &[("remote", &peer)]).await;
+        let mut first = runtime.subscribe("first".into()).unwrap();
+        let mut second = runtime.subscribe("second".into()).unwrap();
+        let tool = subscriptions::McpSubscriptionTool::new(runtime);
+        invoke_as(&tool, "first", message_watch()).await.unwrap();
+        invoke_as(
+            &tool,
+            "first",
+            json!({"operation":"read_resource","server":"remote","uri":"test://messages"}),
+        )
+        .await
+        .unwrap();
+        // The second command completes on the same worker, without a wire change.
+        invoke_as(&tool, "second", message_watch()).await.unwrap();
+        assert!(first.receiver.is_empty());
+        assert!(second.receiver.is_empty());
+        peer.resource_updated();
+        for route in [&mut first, &mut second] {
+            tokio::time::timeout(Duration::from_secs(10), route.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn resource_watch_tracks_replacements_on_resource_only_servers() {
+    let peer = Peer::with_protocol(vec![], true).await;
+    peer.state.lock().await.capabilities = json!({"resources":{"subscribe":true}});
+    // There is no initial catalog stream for runtime() to wait for.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcp.json");
+    config(&path, &[("remote", &peer)]);
+    let runtime = connect(Some(&path), &[], false, CredentialStorage::Memory)
+        .await
+        .unwrap();
+    let mut first = runtime.subscribe("first".into()).unwrap();
+    let second = runtime.subscribe("second".into()).unwrap();
+    let tool = subscriptions::McpSubscriptionTool::new(runtime);
+    invoke_as(&tool, "first", message_watch()).await.unwrap();
+    invoke_as(&tool, "second", message_watch()).await.unwrap();
+    assert!(first.receiver.is_empty());
+    let mut other = message_watch();
+    other["notifications"]["resourceSubscriptions"] = json!(["test://other"]);
+    invoke_as(&tool, "second", other).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), first.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(second.receiver.is_empty());
+}
+
+#[tokio::test]
+async fn resource_watch_catches_up_after_recovery_not_during_backoff() {
+    let peer = Peer::with_protocol(vec![], true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime(&dir.path().join("mcp.json"), &[("remote", &peer)]).await;
+    let mut route = runtime.subscribe("refresh-test".into()).unwrap();
+    let tool = subscriptions::McpSubscriptionTool::new(runtime);
+    invoke_discovery(&tool, message_watch()).await.unwrap();
+    let (release, gate) = oneshot::channel();
+    peer.state.lock().await.listen_gate = Some(gate);
+    peer.notifications.send("disconnect".into()).unwrap();
+    eventually(async || {
+        let status = invoke_discovery(&tool, json!({"operation":"status","server":"remote"}))
+            .await
+            .unwrap();
+        status["acknowledged"]["resourceSubscriptions"].is_null()
+            && peer.state.lock().await.listen_gate.is_none()
+    })
+    .await;
+    assert!(route.receiver.is_empty());
+    release.send(()).unwrap();
+    // The recovered filter is identical, but updates could have been missed.
+    tokio::time::timeout(Duration::from_secs(10), route.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    peer.resource_updated();
+    tokio::time::timeout(Duration::from_secs(10), route.recv())
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
