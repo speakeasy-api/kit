@@ -425,6 +425,26 @@ fn emit(runtime: &McpRuntime, server: &str, session: &str, interest: &Snapshot) 
     );
 }
 
+// A watch revision matters even if the filter is identical: Pending and
+// recovery may have coalesced. Only reconcile the gap once it ends, or on
+// terminal failure. A closed sender after Closed is not another gap.
+fn status_invalidates(
+    status: &mut Option<watch::Receiver<McpSubscriptionStatus>>,
+    polled_change: bool,
+) -> bool {
+    let Some(rx) = status else {
+        return false;
+    };
+    let current = rx.borrow_and_update();
+    let changed = polled_change || current.has_changed();
+    let invalidate = changed && !matches!(*current, McpSubscriptionStatus::Pending);
+    if matches!(*current, McpSubscriptionStatus::Closed { .. }) {
+        drop(current);
+        *status = None;
+    }
+    invalidate
+}
+
 async fn run(weak: Weak<Inner>, server: String, mut commands: mpsc::Receiver<Command>) {
     let mut current: Option<Arc<McpConnection>> = None;
     let mut events: Option<broadcast::Receiver<McpServerEvent>> = None;
@@ -535,7 +555,11 @@ async fn run(weak: Weak<Inner>, server: String, mut commands: mpsc::Receiver<Com
             Ready::Wake => {}
             Ready::Status(update) => {
                 if update.is_err() {
+                    // Unexpected sender loss without an explicit terminal status.
                     status = None;
+                } else if !status_invalidates(&mut status, true) {
+                    // The next worker pass still refreshes acknowledgments.
+                    continue;
                 }
                 if let Some(inner) = weak.upgrade() {
                     let runtime = McpRuntime { inner };
@@ -648,15 +672,14 @@ async fn run(weak: Weak<Inner>, server: String, mut commands: mpsc::Receiver<Com
                             .notification_interests
                             .insert(server.clone(), interest);
                     }
-                    // Notify pre-existing interests of the shared stream change,
-                    // but do not wake the new interest just because it subscribed.
-                    if let Some(status) = &mut status {
-                        status.borrow_and_update();
-                    }
+                    // Sharing an existing URI does not replace the stream. Only
+                    // invalidate prior interests if the SDK published a change.
                     update_acknowledgments(&runtime, &server, &latest, &wire);
-                    for (session, interest) in &latest {
-                        if *session != command.session {
-                            emit(&runtime, &server, session, interest);
+                    if status_invalidates(&mut status, false) {
+                        for (session, interest) in &latest {
+                            if *session != command.session {
+                                emit(&runtime, &server, session, interest);
+                            }
                         }
                     }
                     Ok(response)
@@ -1072,6 +1095,28 @@ mod tests {
     use agentkit_core::{SessionId, TurnId};
     use agentkit_tools_core::{AllowAllPermissions, OwnedToolContext};
     use serde_json::json;
+
+    #[test]
+    fn coalesced_recovery_and_terminal_status_each_invalidate_once() {
+        let active = McpSubscriptionStatus::Active {
+            requested: McpSubscriptionFilter::default(),
+            acknowledged: McpSubscriptionFilter::default(),
+        };
+        let (tx, rx) = watch::channel(active.clone());
+        let mut status = Some(rx);
+        tx.send_replace(McpSubscriptionStatus::Pending);
+        tx.send_replace(active);
+        assert!(status_invalidates(&mut status, false));
+        assert!(!status_invalidates(&mut status, false));
+
+        tx.send_replace(McpSubscriptionStatus::Closed {
+            graceful: true,
+            error: None,
+        });
+        drop(tx);
+        assert!(status_invalidates(&mut status, false));
+        assert!(status.is_none());
+    }
 
     fn context(session: &str) -> OwnedToolContext {
         OwnedToolContext {
