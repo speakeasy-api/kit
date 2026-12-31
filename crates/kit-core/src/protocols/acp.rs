@@ -421,6 +421,21 @@ fn projected_media(part: &Part) -> bool {
     }
 }
 
+fn replay_link(part: &Part) -> bool {
+    let data = match part {
+        Part::Media(media) => &media.data,
+        Part::File(file) => &file.data,
+        _ => return false,
+    };
+    match data {
+        DataRef::Handle(_) => true,
+        DataRef::Uri(uri) => !uri
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")),
+        DataRef::InlineText(_) | DataRef::InlineBytes(_) => false,
+    }
+}
+
 fn replay_tool_media(output: &ToolOutput) -> Option<Vec<agentkit_acp::ToolCallContent>> {
     let ToolOutput::Parts(parts) = output else {
         return None;
@@ -433,7 +448,7 @@ fn replay_tool_media(output: &ToolOutput) -> Option<Vec<agentkit_acp::ToolCallCo
             .iter()
             .enumerate()
             .filter_map(|(index, part)| {
-                if !matches!(part, Part::Text(_)) && !projected_media(part) {
+                if !matches!(part, Part::Text(_)) && !projected_media(part) && !replay_link(part) {
                     return None;
                 }
                 let block = user_replay_content(part)?.content;
@@ -7092,6 +7107,24 @@ pub(super) mod tests {
                 &update["rawOutput"][part]["Media"]["data"]["Uri"]
             );
         }
+    }
+
+    #[test]
+    fn v1_mixed_tool_replay_preserves_links_without_repeating_data_uris() {
+        let image = |data| Part::media(Modality::Image, "image/png", data);
+        let output = ToolOutput::parts(vec![
+            image(DataRef::inline_bytes([1, 2, 3])),
+            image(DataRef::uri("https://example.com/image.png")),
+            image(DataRef::uri("data:image/png;base64,BAUG")),
+            image(DataRef::Handle(agentkit_core::ArtifactId::new("image"))),
+            Part::file(DataRef::uri("file:///tmp/notes.txt")),
+        ]);
+        let blocks = serde_json::to_value(replay_tool_media(&output)).unwrap();
+        assert_eq!(blocks.as_array().unwrap().len(), 4);
+        assert_eq!(blocks[0]["content"]["data"], "AQID");
+        assert_eq!(blocks[1]["content"]["uri"], "https://example.com/image.png");
+        assert_eq!(blocks[2]["content"]["uri"], "artifact://image");
+        assert_eq!(blocks[3]["content"]["uri"], "file:///tmp/notes.txt");
     }
 
     #[test]
