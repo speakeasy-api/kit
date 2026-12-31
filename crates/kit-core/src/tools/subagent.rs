@@ -26,6 +26,7 @@ const MAX_LIVE_SUBAGENTS: usize = 120;
 const MAX_TREE_SUBAGENTS: usize = MAX_LIVE_SUBAGENTS;
 const DELEGATION_USAGE: &str = "Delegate work that can proceed in parallel with other work, or a self-contained piece of work whose intermediate reads, attempts and output your conversation does not need, when only its outcome matters for what comes next, such as one step of a longer sequence. A subagent parallelizes model work, not tool calls: one `compose` call already reads, edits and runs across many files at once, and each subagent adds its own sequence of requests, so delegation pays off when a piece needs substantial reasoning or writing of its own. Keep work yourself when later steps depend on its details rather than its outcome.\n\nIn the prompt, state which files or directories it owns, any interface it must honor or provide, the command that verifies its work, and what to return. Only its final message enters your conversation, so ask for the outcome you need.";
 const FRESH_USAGE: &str = "A fresh subagent starts from your prompt alone: its requests carry only that prompt and what it reads itself, and it forms its own view without your conclusions. A fork carries your entire conversation in every request it makes. When what the work needs from your conversation fits in the prompt (paths, findings, constraints), or when its judgement should be independent of yours, a fresh subagent is cheaper and unbiased. The delegation criteria and brief contents are the same as for `fork`. A fresh subagent knows nothing you have learned, so also include the relevant paths, findings and constraints.";
+const FRESH_ONLY_USAGE: &str = "A fresh subagent starts from your prompt alone and knows nothing you have learned, so include the relevant paths, findings and constraints.";
 pub(crate) const TREE_SLOTS_ENV: &str = "KIT_SUBAGENT_TREE_SLOTS";
 pub(crate) const PROMPT_CACHE_KEY_ENV: &str = "KIT_PROMPT_CACHE_KEY";
 
@@ -2544,10 +2545,16 @@ fn call_id_schema() -> serde_json::Value {
 }
 
 impl SubagentTool {
-    pub fn new(manager: Subagents, depth: usize) -> Self {
+    /// `forks` says whether the catalog also offers `fork`, which this text compares against.
+    pub fn new(manager: Subagents, depth: usize, forks: bool) -> Self {
         let harnesses = manager.harness_references();
+        let usage = if forks {
+            FRESH_USAGE.to_owned()
+        } else {
+            format!("{FRESH_ONLY_USAGE} {DELEGATION_USAGE}")
+        };
         let description = format!(
-            "Start a subagent in a fresh conversation, optionally on a configured ACP harness or model, and return its reusable session value. Prefer a short role-oriented display name. {FRESH_USAGE} Omit `harness` and `model` unless the user or active workflow explicitly supplies the exact override or a configured alias. Never choose an override based on your own model, provider, publisher, familiarity, cost, or perceived quality; advertised choices indicate availability, not preference."
+            "Start a subagent in a fresh conversation, optionally on a configured ACP harness or model, and return its reusable session value. Prefer a short role-oriented display name. {usage} Omit `harness` and `model` unless the user or active workflow explicitly supplies the exact override or a configured alias. Never choose an override based on your own model, provider, publisher, familiarity, cost, or perceived quality; advertised choices indicate availability, not preference."
         );
         let input_schema = Value::Object(Map::from_iter([
             ("type".into(), Value::from("object")),

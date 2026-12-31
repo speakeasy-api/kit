@@ -27,6 +27,7 @@ async fn successful_subagent_prompt_and_fork_project_before_completion_on_both_p
         .unwrap();
         let runtime =
             crate::Runtime::with_acp_harnesses(runtime, harnesses, "acp.rich".into()).unwrap();
+        let runtime = crate::Runtime::with_fork_subagents(runtime, true).unwrap();
         let session = if child_v2 {
             "real-child-v2"
         } else {

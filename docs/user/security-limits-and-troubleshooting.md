@@ -141,7 +141,8 @@ Provider context windows, model token limits, child-agent turn limits, remote ra
 3. A permission request is cancelled only when the child offers no allow option. Check which options the child provides.
 4. For a depth or live-session limit, inspect retained handles with `subagents({})`, reuse `prompt`, close unneeded children with `close`, or simplify fan-out.
 5. `ACP harness does not support session/fork` means the generic harness did not advertise native fork; transcript fallback exists only for `acp.kit`.
-6. For `stale subagent generation`, use the newest session value. After an unsuccessful dispatched continuation, start a new child because the old session is retired.
+6. If the `fork` tool is missing, [enable subagent forks](getting-started-and-configuration.md#enable-subagent-forks) and restart Kit.
+7. For `stale subagent generation`, use the newest session value. After an unsuccessful dispatched continuation, start a new child because the old session is retired.
 
 ### MCP tools are missing or authentication fails
 

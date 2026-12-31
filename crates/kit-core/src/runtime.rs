@@ -886,8 +886,35 @@ struct SkillScanCache {
 pub(crate) mod titles;
 pub use titles::TitleConfig;
 
+/// How to batch tool calls, delegate and check work.
+const WORKING_GUIDANCE: &str = concat!(
+    "Combine related tool calls in one program and return only the results needed for your next decision. ",
+    "Finish each step in one program: make the edits, then run the checks after them, and return only failures. ",
+    "Put independent reads and reference questions in one program instead of asking them one at a time. ",
+    "A string inside a program decodes escapes such as `\\n` before the command sees them. ",
+    "Pass scripts, patches and file contents that contain backslashes through `input` and reference them from the program. ",
+    "Work through the task to completion. ",
+    "Run independent operations in parallel when supported. ",
+    "Use a skill only when its instructions apply, and reuse context you already have. ",
+    "When a task has large parts that fit in separate modules, split the writing. ",
+    "Once you understand the requirements, start two or three subagents together in one background program, each owning one module. ",
+    "Brief each in a few sentences: its file, the interface it must provide, the requirements it covers and one quick check to run. ",
+    "Write the shared core and the integration yourself at the same time, and do not wait for or redo their parts. ",
+    "When they finish, integrate their modules and test the whole. ",
+    "Do small or tightly coupled changes alone. ",
+    "A subagent starts subagents of its own only when its assignment asks for them. ",
+    "Explicit instructions about subagents override these defaults. ",
+    "Match the checking to the change: for a small edit or lookup, do it and confirm the result once in the same program, then finish. ",
+    "Do not work it out a second way. ",
+    "For larger work, once the feature and its tests pass, do one broad audit in a single script covering the riskiest interactions and, for every part including those subagents wrote, its boundary and invalid inputs. ",
+    "Fix what it finds, rerun the full suite, and finish. ",
+    "Investigate further only if a requirement is broken. ",
+    "Report the outcome and any remaining limitations concisely. ",
+);
+
 pub struct Runtime {
     ask_user_enabled: bool,
+    fork_subagents: bool,
     eval: Option<crate::tools::EvalTool>,
     root: PathBuf,
     adapter: SelectableAdapter,
@@ -1024,6 +1051,7 @@ impl Runtime {
         });
         Ok(Arc::new(Self {
             ask_user_enabled: true,
+            fork_subagents: false,
             eval: None,
             root,
             adapter,
@@ -1375,6 +1403,14 @@ impl Runtime {
             "could not configure user questions after runtime was shared".to_string()
         })?;
         runtime.ask_user_enabled = enabled;
+        Ok(Arc::new(runtime))
+    }
+
+    /// Offers the `fork` tool to the native agent. Off by default.
+    pub fn with_fork_subagents(runtime: Arc<Self>, enabled: bool) -> Result<Arc<Self>, String> {
+        let mut runtime = Arc::try_unwrap(runtime)
+            .map_err(|_| "could not configure forks after runtime was shared".to_string())?;
+        runtime.fork_subagents = enabled;
         Ok(Arc::new(runtime))
     }
 
@@ -1898,6 +1934,7 @@ impl Runtime {
             .map_err(AcpRuntimeError::Loop)?;
         let runtime = Self {
             ask_user_enabled: self.ask_user_enabled,
+            fork_subagents: self.fork_subagents,
             eval: self.eval.clone(),
             root: root.clone(),
             adapter: self.adapter.clone(),
@@ -2384,9 +2421,15 @@ impl Runtime {
         if let Some(eval) = &self.eval {
             children.register(Observed::new(eval.clone()));
         }
+        children.register(Observed::new(SubagentTool::new(
+            subagents.clone(),
+            depth,
+            self.fork_subagents,
+        )));
+        if self.fork_subagents {
+            children.register(Observed::new(ForkTool::new(subagents.clone(), depth)));
+        }
         children
-            .register(Observed::new(SubagentTool::new(subagents.clone(), depth)))
-            .register(Observed::new(ForkTool::new(subagents.clone(), depth)))
             .register(Observed::new(PromptTool::new(subagents.clone())))
             .register(Observed::new(SubagentsTool::new(subagents.clone())))
             .register(Observed::new(CloseTool::new(subagents, {
@@ -3474,11 +3517,12 @@ impl Runtime {
                 "You are a coding agent using Kit version {} as your harness, working in {}. This is your cwd and project context, not a filesystem boundary. ",
                 "Inspect before editing. Keep changes focused and verify them appropriately. ",
                 "Treat unfamiliar files or edits as user work, and never run destructive commands (such as `git reset --hard` or `git checkout --`) unless explicitly requested. ",
-                "Think in systems and solve problems with comprehensive Runlet programs rather than iterating over many small turns: combine independent reads, searches, edits, and checks into one program, process and filter intermediate results inside the program, and return only the minimal output needed in context. ",
+                "{}",
                 "Keep tool output lean: use targeted paths, ranges, filters, and bounded `head`/`tail` output. Do not dump whole trees, generated files, long successful build logs, credential files, or environment contents.\n\n"
             ),
             env!("CARGO_PKG_VERSION"),
             self.root.display(),
+            WORKING_GUIDANCE,
         )
     }
 }

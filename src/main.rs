@@ -1556,7 +1556,16 @@ const CONFIG_MIGRATIONS: &[ConfigMigration] = &[
     ConfigMigration {
         apply: migrate_titles,
     },
+    ConfigMigration {
+        apply: migrate_fork_subagents,
+    },
 ];
+
+fn migrate_fork_subagents(config: &mut toml::Table) {
+    config
+        .entry("fork_subagents")
+        .or_insert(toml::Value::Boolean(false));
+}
 
 fn migrate_titles(config: &mut toml::Table) {
     config
@@ -1631,6 +1640,8 @@ fn migrate_config(mut config: toml::Table) -> toml::Table {
 #[derive(Debug, Default, Deserialize)]
 struct Config {
     ask_user: Option<bool>,
+    #[serde(default)]
+    fork_subagents: bool,
     skill_poll_interval_seconds: Option<u64>,
     #[serde(default)]
     compaction: kit::compaction::policy::CompactionConfig,
@@ -2713,6 +2724,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             let runtime = kit::Runtime::with_eval(runtime, config.experimental.eval)?;
             let runtime = kit::Runtime::with_ask_user(runtime, config.ask_user.unwrap_or(true))?;
+            let runtime = kit::Runtime::with_fork_subagents(runtime, config.fork_subagents)?;
             let runtime = kit::Runtime::with_hooks(runtime)?;
             let runtime = kit::Runtime::with_plugin_runtime(runtime, plugins)?;
             let runtime = kit::Runtime::with_telemetry(runtime, telemetry_settings.clone())?;
@@ -2845,6 +2857,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             let runtime = kit::Runtime::with_eval(runtime, config.experimental.eval)?;
             let runtime = kit::Runtime::with_ask_user(runtime, config.ask_user.unwrap_or(true))?;
+            let runtime = kit::Runtime::with_fork_subagents(runtime, config.fork_subagents)?;
             let runtime = kit::Runtime::with_hooks(runtime)?;
             let runtime = kit::Runtime::with_plugin_runtime(runtime, plugins)?;
             let runtime = kit::Runtime::with_telemetry(runtime, telemetry_settings.clone())?;
@@ -2938,6 +2951,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             let runtime = kit::Runtime::with_eval(runtime, config.experimental.eval)?;
             let runtime = kit::Runtime::with_ask_user(runtime, config.ask_user.unwrap_or(true))?;
+            let runtime = kit::Runtime::with_fork_subagents(runtime, config.fork_subagents)?;
             let runtime = kit::Runtime::with_hooks(runtime)?;
             let runtime = kit::Runtime::with_plugin_runtime(runtime, plugins)?;
             let runtime = kit::Runtime::with_telemetry(runtime, telemetry_settings.clone())?;
@@ -3627,6 +3641,25 @@ mod tests {
             assert!(Config::load(&path).is_err(), "{text}");
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn config_fork_subagents_defaults_off_and_requires_a_boolean() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        assert!(!Config::default().fork_subagents);
+        for (text, expected) in [
+            ("", false),
+            ("fork_subagents = false", false),
+            ("fork_subagents = true", true),
+        ] {
+            fs::write(&path, text).unwrap();
+            assert_eq!(Config::load(&path).unwrap().fork_subagents, expected);
+            let migrated = super::migrate_config(toml::from_str(text).unwrap());
+            assert_eq!(super::migrate_config(migrated.clone()), migrated);
+        }
+        fs::write(&path, "fork_subagents = 'true'").unwrap();
+        assert!(Config::load(&path).is_err());
     }
 
     #[test]

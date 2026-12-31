@@ -33,7 +33,7 @@ impl ExecutionModeOverrides {
 }
 
 const ULTRA: &str = "Ultra mode: For substantial tasks, decompose independent work and proactively \
-    run subagent or fork calls in parallel through compose. Give each agent a bounded assignment and \
+    run subagent calls in parallel through compose. Give each agent a bounded assignment and \
     disjoint write ownership. Work on the critical path yourself. Use an independent reviewer for \
     consequential changes, verify the evidence, reconcile disagreements, and synthesize one answer. \
     Handle simple or tightly coupled tasks directly. Respect user limits on delegation.";
