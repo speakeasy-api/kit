@@ -926,6 +926,7 @@ mod tests {
                 "usage",
                 None,
                 crate::compaction::policy::CompactionConfig::default(),
+                None,
             );
             let history = vec![
                 Item::text(ItemKind::User, "old question ".repeat(10_000)).into(),
