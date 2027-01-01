@@ -347,9 +347,9 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-openai"
-version = "0.12.8"
+version = "0.12.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb9284cb5e8792531fdbde8442500b1b2a2da66207b00835fdeeeb66f3d21978"
+checksum = "62b0b7fdbc078a005ab787d44ac70d2ecd31ef56f5586afa33016443284e7360"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-core",
