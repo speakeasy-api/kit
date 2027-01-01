@@ -48,6 +48,7 @@ fn retry_projection_bounds_schedules_and_keeps_exact_terminal_accounting() {
         .count();
     assert_eq!(further + 2, usize::from(MAX_SCHEDULED));
     let terminal = AgentEvent::ProviderRetry(ProviderRetryEvent::Stopped(ProviderFailure {
+        recovery_complete: true,
         last_attempt_reason: None,
         route: ProviderRoute::OpenAiChatGptResponses,
         reason: ProviderFailureReason::RetryExhausted,

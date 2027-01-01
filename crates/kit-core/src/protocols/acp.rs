@@ -2258,8 +2258,9 @@ impl Server {
             additional_directories,
             integration: Arc::new(observer),
             cancellation: handle.cancellation_handle(),
-            // v1 can warn about an interruption, but cannot retract published chunks.
-            response_attempt_replacement: false,
+            // An interruption notice separates divergent output on v1. Without
+            // notices the client has no way to distinguish two answers.
+            response_attempt_replacement: notices_supported,
         };
         let driver = match runtime
             .start_acp_driver_with_mcp(context, &mut claim, forked, mcp)
@@ -3771,63 +3772,47 @@ async fn prompt_step<S: ModelSession>(
     background: Option<(&TaskManagerHandle, &BackgroundJobs)>,
     progress: &mut PromptSteps,
 ) -> Result<Option<LoopStep>, LoopError> {
-    let mut failed = None;
-    loop {
-        // Box the per-step driver future once per turn/tool step rather than
-        // boxing every streamed `next_event` token, keeping ACP worker stacks
-        // small in debug builds with zero per-token heap allocation.
-        let step = progress
-            .assignment
-            .step(
-                allow_follow_up,
-                Box::pin(driver.next_with_cancellation(cancellation.clone())),
-            )
-            .await;
-        if matches!(
-            step,
-            Ok(LoopStep::Interrupt(LoopInterrupt::AwaitingInput(_)))
-        ) {
-            if let Some(error) = failed {
-                return Err(error);
-            }
-            if let Some(result) = progress.pending.take() {
-                return Ok(Some(LoopStep::Finished(result)));
-            }
-        }
-        // A real step supersedes the provisional result; an empty probe above
-        // must preserve its stop reason and any Persistent reminder.
-        progress.pending = None;
-        let Some((tasks, jobs)) = background.filter(|_| allow_follow_up) else {
-            return step.map(Some);
-        };
-        match step {
-            Ok(LoopStep::Finished(result))
-                if settle_handoff && crate::modes::is_handoff(&result) =>
-            {
-                progress.pending = Some(result);
-                failed = None;
-            }
-            // Probe only for detached results; never replay the user input.
-            Err(error) if failed.is_none() && progress.assignment.recoverable(&error) => {
-                failed = Some(error);
-            }
-            other => return other.map(Some),
-        }
-        match select(
-            std::pin::pin!(cancellation.cancelled()),
-            std::pin::pin!(settle_background_jobs(tasks, jobs)),
+    // Box the per-step driver future once per turn/tool step rather than
+    // boxing every streamed `next_event` token, keeping ACP worker stacks
+    // small in debug builds with zero per-token heap allocation.
+    let step = progress
+        .assignment
+        .step(
+            allow_follow_up,
+            Box::pin(driver.next_with_cancellation(cancellation.clone())),
         )
-        .await
-        {
-            Either::Left(((), _)) => return Err(LoopError::Cancelled),
-            Either::Right((result, _)) => {
-                result.map_err(|error| LoopError::InvalidState(error.to_string()))?;
-            }
+        .await;
+    if matches!(
+        step,
+        Ok(LoopStep::Interrupt(LoopInterrupt::AwaitingInput(_)))
+    ) && let Some(result) = progress.pending.take()
+    {
+        return Ok(Some(LoopStep::Finished(result)));
+    }
+    // A real step supersedes the provisional result; an empty probe above
+    // must preserve its stop reason and any Persistent reminder.
+    progress.pending = None;
+    let Some((tasks, jobs)) = background.filter(|_| allow_follow_up) else {
+        return step.map(Some);
+    };
+    match step {
+        Ok(LoopStep::Finished(result)) if settle_handoff && crate::modes::is_handoff(&result) => {
+            progress.pending = Some(result);
         }
-        if failed.is_none() {
-            return Ok(None);
+        other => return other.map(Some),
+    }
+    match select(
+        std::pin::pin!(cancellation.cancelled()),
+        std::pin::pin!(settle_background_jobs(tasks, jobs)),
+    )
+    .await
+    {
+        Either::Left(((), _)) => return Err(LoopError::Cancelled),
+        Either::Right((result, _)) => {
+            result.map_err(|error| LoopError::InvalidState(error.to_string()))?;
         }
     }
+    Ok(None)
 }
 
 async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
@@ -7421,6 +7406,7 @@ pub(super) mod tests {
                 }
             } else {
                 ProviderRetryEvent::Stopped(ProviderFailure {
+                    recovery_complete: true,
                     last_attempt_reason: None,
                     route: ProviderRoute::OpenAiChatGptResponses,
                     reason: ProviderFailureReason::RetryExhausted,
@@ -8569,6 +8555,7 @@ pub(super) mod tests {
 
     #[derive(Clone)]
     struct BrokenStream {
+        interrupted: Option<Vec<Arc<Item>>>,
         release: Arc<Notify>,
         detach: bool,
     }
@@ -8602,17 +8589,25 @@ pub(super) mod tests {
             if std::mem::take(&mut self.detach) {
                 return script.begin_turn(request, None).await;
             }
+            if request.transcript.last().unwrap().kind == ItemKind::User {
+                return Err(agentkit_loop::inference::StopReason::InvalidInput.error());
+            }
             self.release.notify_one();
-            if request.transcript.last().unwrap().kind != ItemKind::Notification {
-                return Err(LoopError::ProviderFailure(Box::new(
-                    agentkit_loop::ProviderFailure {
-                        route: agentkit_loop::ProviderRoute::OpenAiChatGptResponses,
-                        reason: agentkit_loop::ProviderFailureReason::Protocol,
-                        last_attempt_reason: Some(agentkit_loop::ProviderFailureReason::Protocol),
-                        upstream: Default::default(),
-                        accounting: Default::default(),
-                    },
-                )));
+            match &mut self.interrupted {
+                None => {
+                    self.interrupted = Some(request.transcript);
+                    return Ok(ScriptTurn {
+                        events: VecDeque::new(),
+                    });
+                }
+                Some(previous) if !previous.is_empty() => {
+                    assert_eq!(&request.transcript, previous);
+                    previous.clear();
+                }
+                Some(_) => assert_eq!(
+                    request.transcript.last().unwrap().kind,
+                    ItemKind::Notification
+                ),
             }
             assert!(
                 !request
@@ -8629,7 +8624,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn persistent_protocol_error_requires_a_real_background_result_to_resume() {
+    async fn persistent_replay_does_not_consume_unrelated_results() {
         for (detach, settle_handoff) in [(false, false), (true, false), (false, true), (true, true)]
         {
             let entered = Arc::new(AtomicBool::new(false));
@@ -8652,7 +8647,11 @@ pub(super) mod tests {
                 release: Arc::clone(&release),
             });
             let mut driver = Agent::builder()
-                .model(BrokenStream { release, detach })
+                .model(BrokenStream {
+                    release,
+                    detach,
+                    interrupted: None,
+                })
                 .add_tool_source(tools)
                 .task_manager(manager)
                 .input(vec![Item::text(ItemKind::User, "start")])

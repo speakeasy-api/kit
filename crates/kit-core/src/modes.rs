@@ -159,18 +159,6 @@ impl Assignment {
         }
     }
 
-    pub(crate) fn recoverable(&self, error: &LoopError) -> bool {
-        self.active
-            && match error {
-                LoopError::ProviderFailure(failure) => {
-                    failure.reason == agentkit_loop::ProviderFailureReason::Protocol
-                }
-                // The completions adapter still flattens its protocol errors.
-                LoopError::Provider(message) => message.starts_with("protocol error:"),
-                _ => false,
-            }
-    }
-
     fn record(&mut self, turn: &TurnResult) {
         // The worker's first line is its outcome. The remaining answer goes
         // to the user, not the next selector. Either may span truncations.

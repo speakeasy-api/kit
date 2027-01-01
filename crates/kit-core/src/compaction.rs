@@ -2755,8 +2755,7 @@ impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
             }
             let proposed = prompt.clone();
             let run = async {
-                let mut builder = crate::request_budget::RequestBudget::current()
-                    .agent()
+                let mut builder = agentkit_loop::Agent::builder()
                     .model(self.adapter.clone())
                     .input(vec![
                         Item::text(ItemKind::System, instructions.clone()),
@@ -3668,10 +3667,11 @@ mod tests {
                 ))));
             }
             if !self.context_error {
-                return Err(LoopError::Provider("not a context rejection".into()));
+                return Err(agentkit_loop::inference::StopReason::InvalidInput.error());
             }
             Err(LoopError::ProviderFailure(Box::new(
                 agentkit_loop::ProviderFailure {
+                    recovery_complete: true,
                     route: agentkit_loop::ProviderRoute::Unknown,
                     reason: agentkit_loop::ProviderFailureReason::InvalidRequest,
                     last_attempt_reason: None,
@@ -5596,7 +5596,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initial_summary_observes_budget_without_retrying_generic_provider_errors() {
+    async fn initial_summary_observes_budget_without_retrying_invalid_input() {
         for accept_below in [usize::MAX, 0] {
             let (backend, requests) = rejecting_backend(false, accept_below);
             let mut metadata = MetadataMap::new();

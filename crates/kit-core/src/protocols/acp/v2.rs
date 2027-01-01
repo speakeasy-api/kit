@@ -237,14 +237,13 @@ impl AcpSessionUpdateSink for ConnectionSink {
 // user callbacks, backend calls, awaits, or fallible external commits under this
 // guard. Each ID is optional and each collection remains valid independently;
 // pending IDs are only hints for the next synchronous notification. The part
-// maps own presentation IDs, independent of durable file state. Clear/reset retire a
-// generation before sending best-effort clears outside the lock. Sink failure
+// maps own presentation IDs, independent of durable file state. Interruption and reset retire a
+// generation before sending best-effort notices outside the lock. Sink failure
 // does not resurrect it. Thus poison recovery preserves these local invariants,
 // not a promise of atomic delivery to the remote client.
 #[derive(Default)]
 struct CurrentReplacementMessages {
-    agent: Option<wire::MessageId>,
-    thoughts: Vec<wire::MessageId>,
+    visible: bool,
     thought_parts: HashMap<PartId, wire::MessageId>,
     pending_thought: Option<wire::MessageId>,
     stable_parts: HashMap<PartId, wire::MessageId>,
@@ -364,7 +363,7 @@ impl<S> ResponseReplacementSink<S> {
                 } else if let Some(replacement) = current.replacement.as_mut() {
                     chunk.message_id = replacement.message_id(ReplacementMessageKind::Agent);
                 }
-                current.agent = Some(chunk.message_id.clone());
+                current.visible = true;
             }
             wire::SessionUpdate::AgentThoughtChunk(chunk) => {
                 if let Some(message_id) = current.pending_thought.take() {
@@ -372,58 +371,22 @@ impl<S> ResponseReplacementSink<S> {
                 } else if let Some(replacement) = current.replacement.as_mut() {
                     chunk.message_id = replacement.message_id(ReplacementMessageKind::Thought);
                 }
-                if current.thoughts.last() != Some(&chunk.message_id)
-                    && !current.thoughts.contains(&chunk.message_id)
-                {
-                    current.thoughts.push(chunk.message_id.clone());
-                }
+                current.visible = true;
             }
             _ => {}
         }
     }
 
-    fn reset(&self) {
-        *self
+    fn retire(&self, replacement: Option<ReplacementGeneration>) -> bool {
+        let next = CurrentReplacementMessages {
+            replacement,
+            ..Default::default()
+        };
+        let mut current = self
             .current
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = CurrentReplacementMessages::default();
-    }
-}
-
-impl<S: AcpSessionUpdateSink> ResponseReplacementSink<S> {
-    fn clear_current(&self, session_id: &wire::SessionId) -> Vec<Result<(), AcpRuntimeError>> {
-        let (agent, thoughts) = {
-            let mut current = self
-                .current
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let agent = current.agent.take();
-            let thoughts = std::mem::take(&mut current.thoughts);
-            current.thought_parts.clear();
-            current.stable_parts.clear();
-            current.pending_agent = None;
-            current.pending_thought = None;
-            current.replacement = Some(ReplacementGeneration::new());
-            (agent, thoughts)
-        };
-        let mut results = Vec::with_capacity(usize::from(agent.is_some()) + thoughts.len());
-        if let Some(message_id) = agent {
-            results.push(self.inner.update(wire::UpdateSessionNotification::new(
-                session_id.clone(),
-                wire::SessionUpdate::AgentMessage(
-                    wire::AgentMessage::new(message_id).content(Vec::new()),
-                ),
-            )));
-        }
-        for message_id in thoughts {
-            results.push(self.inner.update(wire::UpdateSessionNotification::new(
-                session_id.clone(),
-                wire::SessionUpdate::AgentThought(
-                    wire::AgentThought::new(message_id).content(Vec::new()),
-                ),
-            )));
-        }
-        results
+            .unwrap_or_else(|error| error.into_inner());
+        std::mem::replace(&mut *current, next).visible
     }
 }
 
@@ -577,11 +540,19 @@ fn notify_hook_message(
 }
 
 impl<S: AcpSessionUpdateSink> ResponseReplacementObserver<S> {
-    fn clear_current(&self) {
-        for result in self.sink.clear_current(&self.session_id) {
-            if let Err(error) = result {
-                tracing::debug!(%error, "failed to queue ACP v2 session update");
-            }
+    fn interrupt_current(&self) {
+        if !self.sink.retire(Some(ReplacementGeneration::new())) {
+            return;
+        }
+        let notice = wire::Notice::new(
+            wire::NoticeSeverity::Warning,
+            "Response interrupted; replacement follows",
+        );
+        if let Err(error) = self.sink.inner.update(wire::UpdateSessionNotification::new(
+            self.session_id.clone(),
+            wire::SessionUpdate::Notice(notice),
+        )) {
+            tracing::debug!(%error, "failed to queue ACP v2 interruption notice");
         }
     }
 }
@@ -651,10 +622,9 @@ where
             }
             return;
         }
-        // A cancelled turn leaves its last streamed attempt visible. Only an explicit
-        // supersession event proves that the current attempt is stale and must be cleared.
+        // Cancellation leaves the last attempt visible without announcing a replacement.
         if matches!(&event.event, AgentEvent::ResponseAttemptSuperseded) {
-            self.clear_current();
+            self.interrupt_current();
             return;
         }
         if matches!(
@@ -664,7 +634,7 @@ where
                 | AgentEvent::ToolExecutionStarted(_)
                 | AgentEvent::ToolResultReceived(_)
         ) {
-            self.sink.reset();
+            self.sink.retire(None);
         }
         if let AgentEvent::ContentDelta(delta) = &event.event {
             self.sink.prepare_content_delta(delta);
@@ -5264,6 +5234,7 @@ mod tests {
                 }
             } else {
                 ProviderRetryEvent::Stopped(ProviderFailure {
+                    recovery_complete: true,
                     last_attempt_reason: None,
                     route: ProviderRoute::OpenAiChatGptResponses,
                     reason: ProviderFailureReason::RetryExhausted,
@@ -5279,7 +5250,7 @@ mod tests {
                 });
             }
             // Retry notices must not become tracked response content that a
-            // supersession clears or replaces with an empty model message.
+            // supersession marks as interrupted.
             observer.handle_event(&ObservedEvent {
                 session_id: Arc::new(loop_id.clone()),
                 event: AgentEvent::ResponseAttemptSuperseded,
@@ -5442,7 +5413,7 @@ mod tests {
         hooks
             .compact_before(&session_id.to_string(), &[], true, "summarize", None)
             .await;
-        observer.clear_current();
+        observer.interrupt_current();
         let updates = recording.updates.lock().unwrap();
         assert_eq!(updates.len(), 2);
         for (notification, title) in updates
@@ -5781,7 +5752,7 @@ mod tests {
     }
 
     #[test]
-    fn response_replacement_clears_and_remaps_message_ids_in_new_chunk_order() {
+    fn response_replacement_interrupts_and_remaps_message_ids_in_new_chunk_order() {
         let integration = AcpIntegration::default();
         let recording = RecordingSink::default();
         let sink = ResponseReplacementSink::new(recording.clone());
@@ -5859,9 +5830,9 @@ mod tests {
         };
         assert!(matches!(
             &updates[1].update,
-            wire::SessionUpdate::AgentMessage(message)
-                if message.message_id == stale_message_id
-                    && message.content.value().is_some_and(Vec::is_empty)
+            wire::SessionUpdate::Notice(notice)
+                if notice.severity == wire::NoticeSeverity::Warning
+                    && notice.title == "Response interrupted; replacement follows"
         ));
         let thought_id = match &updates[2].update {
             wire::SessionUpdate::AgentThoughtChunk(chunk) => chunk.message_id.clone(),
@@ -5899,21 +5870,10 @@ mod tests {
             wire::SessionUpdate::StateUpdate(wire::StateUpdate::Running(_))
         ));
         let updates = &recorded[1..];
-        assert_eq!(updates.len(), 9);
-        assert!(matches!(
-            &updates[6].update,
-            wire::SessionUpdate::AgentMessage(message)
-                if message.message_id == replacement_message_id
-                    && message.content.value().is_some_and(Vec::is_empty)
-        ));
+        assert_eq!(updates.len(), 8);
+        assert_eq!(updates[6].update, updates[1].update);
         assert!(matches!(
             &updates[7].update,
-            wire::SessionUpdate::AgentThought(message)
-                if message.message_id == thought_id
-                    && message.content.value().is_some_and(Vec::is_empty)
-        ));
-        assert!(matches!(
-            &updates[8].update,
             wire::SessionUpdate::AgentMessageChunk(chunk)
                 if chunk.message_id != replacement_message_id
                     && chunk.message_id != stale_message_id
@@ -5925,7 +5885,7 @@ mod tests {
             turn_id: agentkit_core::TurnId::new("turn-2"),
         });
         emit(AgentEvent::ResponseAttemptSuperseded);
-        assert_eq!(recording.updates.lock().unwrap().len(), 10);
+        assert_eq!(recording.updates.lock().unwrap().len(), 9);
     }
 
     #[test]
@@ -6248,7 +6208,9 @@ mod tests {
                         metadata: MetadataMap::new(),
                     }))]),
                 }),
-                TestOutcome::ProviderError => Err(LoopError::Provider("provider failed".into())),
+                TestOutcome::ProviderError => {
+                    Err(LoopError::InvalidState("provider failed".into()))
+                }
             }
         }
     }

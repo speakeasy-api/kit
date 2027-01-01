@@ -36,7 +36,7 @@ impl ModelSession for Model {
     type Turn = Turn;
     async fn begin_turn(
         &mut self,
-        mut request: TurnRequest,
+        request: TurnRequest,
         _: Option<&TurnCancellation>,
     ) -> Result<Turn, LoopError> {
         self.turn += 1;
@@ -53,28 +53,24 @@ impl ModelSession for Model {
                 (vec![item], FinishReason::ToolCall, Some(call))
             }
             2 => {
-                // This model turn is now in progress. Finish the tool and wait
-                // for the manager to publish its queued loop update BEFORE
-                // returning the foreground response. No scheduling sleeps.
-                self.release.notify_one();
-                loop {
-                    if matches!(
-                        self.tasks.next_event().await,
-                        Some(agentkit_task_manager::TaskEvent::Completed(_, _))
-                    ) {
-                        break;
+                if !self.tasks.list_running().await.is_empty() {
+                    // This model turn is now in progress. Finish the tool and wait
+                    // for the manager to publish its queued loop update BEFORE
+                    // returning the foreground response. No scheduling sleeps.
+                    self.release.notify_one();
+                    loop {
+                        if matches!(
+                            self.tasks.next_event().await,
+                            Some(agentkit_task_manager::TaskEvent::Completed(_, _))
+                        ) {
+                            break;
+                        }
                     }
-                }
-                assert!(self.tasks.list_running().await.is_empty());
-                if self.fail_foreground {
-                    crate::ExecutionModes {
-                        persistent: true,
-                        ..Default::default()
+                    assert!(self.tasks.list_running().await.is_empty());
+                    if std::mem::take(&mut self.fail_foreground) {
+                        self.turn -= 1;
+                        return Ok(Turn(VecDeque::new())); // premature EOF
                     }
-                    .apply(&mut request);
-                    return Err(LoopError::Provider(
-                        "protocol error: interrupted stream".into(),
-                    ));
                 }
                 (
                     vec![Item::text(ItemKind::Assistant, self.answers[0])],
@@ -266,7 +262,12 @@ async fn persistent_worker_receives_queued_result_before_discovery() {
 #[tokio::test]
 async fn persistent_headless_protocol_error_consumes_queued_result() {
     assert_eq!(
-        detached_reply(["", "recovered"], crate::modes::FollowUp::Persistent, true).await,
+        detached_reply(
+            ["waiting", "recovered"],
+            crate::modes::FollowUp::Persistent,
+            true
+        )
+        .await,
         "recovered"
     );
 }
@@ -461,7 +462,7 @@ impl ModelSession for FailingFollowUp {
             return Err(if self.cancel {
                 LoopError::Cancelled
             } else {
-                LoopError::Provider("rate limited".into())
+                agentkit_loop::inference::StopReason::QuotaUnavailable.error()
             });
         };
         let text = if finish_reason == FinishReason::Completed {
@@ -514,7 +515,7 @@ async fn persistent_failure_is_not_a_successful_completion() {
     ] {
         assert!(matches!(
             failing_follow_up("Updated the file.", responses, false).await,
-            Err(LoopError::Provider(_))
+            Err(LoopError::Provider(_) | LoopError::ProviderFailure(_))
         ));
     }
     assert!(matches!(

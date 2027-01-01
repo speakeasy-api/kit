@@ -2694,8 +2694,7 @@ impl Runtime {
             } else {
                 SessionStartInputTrigger::Startup
             };
-            let mut builder = crate::request_budget::RequestBudget::current()
-                .agent()
+            let mut builder = agentkit_loop::Agent::builder()
                 .context_recovery(ContextRecoveryPolicy {
                     max_attempts: 3,
                     budget: Duration::from_secs(
@@ -2900,8 +2899,7 @@ impl Runtime {
         let task_manager = background_task_manager();
         let tasks = task_manager.handle();
         let background_jobs = BackgroundJobs::default();
-        let builder = crate::request_budget::RequestBudget::current()
-            .agent()
+        let builder = agentkit_loop::Agent::builder()
             .context_recovery(ContextRecoveryPolicy {
                 max_attempts: 3,
                 budget: Duration::from_secs(
@@ -3404,8 +3402,7 @@ impl Runtime {
         } else {
             SessionStartInputTrigger::Startup
         };
-        let mut builder = crate::request_budget::RequestBudget::current()
-            .agent()
+        let mut builder = agentkit_loop::Agent::builder()
             .context_recovery(ContextRecoveryPolicy {
                 max_attempts: 3,
                 budget: Duration::from_secs(
@@ -5365,7 +5362,6 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
     let mut truncated = false;
     let mut handoff = None;
     let mut assignment = crate::modes::Assignment::default();
-    let mut protocol_error = None;
     loop {
         // Read running state BEFORE probing the loop: completion publishes its
         // loop update atomically with clearing running. The probe therefore
@@ -5375,15 +5371,6 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
             None => false,
         };
         let step = match assignment.step(true, driver.next()).await {
-            Err(error)
-                if tasks.is_some()
-                    && protocol_error.is_none()
-                    && assignment.recoverable(&error) =>
-            {
-                // Probe for detached work without ever replaying the user's input.
-                protocol_error = Some(error);
-                continue;
-            }
             Err(LoopError::Mutator(message))
                 if !output.is_empty() && message.starts_with("discovery failed:") =>
             {
@@ -5395,7 +5382,6 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
         };
         match step {
             LoopStep::Finished(result) => {
-                protocol_error = None;
                 if result.finish_reason == FinishReason::Cancelled {
                     return Err(LoopError::Cancelled);
                 }
@@ -5457,9 +5443,6 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
             }
             LoopStep::Interrupt(LoopInterrupt::AwaitingInput(_)) if tasks.is_some() => {
                 if !running {
-                    if let Some(error) = protocol_error {
-                        return Err(error);
-                    }
                     if let Some(marker) = handoff.take() {
                         assignment = Default::default();
                         driver.submit_input(vec![marker])?;

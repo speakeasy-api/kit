@@ -581,7 +581,9 @@ async fn subscription_retries_one_malformed_stream_and_replaces_partial_output_o
                                 assert_eq!(
                                     failure.reason,
                                     if partial {
-                                        Failure::Protocol
+                                        Failure::Stopped(
+                                            agentkit_loop::inference::StopReason::OutputIrrevocable,
+                                        )
                                     } else {
                                         Failure::RetryExhausted
                                     }
@@ -1242,7 +1244,7 @@ async fn subscription_failed_refresh_does_not_replay_a_historical_401() {
 async fn subscription_retries_statuses_until_success() {
     let (endpoint, peer) = server(|listener| {
         let (_, first) = http(&listener, "530 Origin Error", "");
-        let (_, second) = http(&listener, "404 Not Found", "");
+        let (_, second) = http(&listener, "503 Service Unavailable", "");
         let (_, third) = http(&listener, "200 OK", &http_answer("retried"));
         assert_eq!(first, second);
         assert_eq!(first, third);
@@ -1275,7 +1277,7 @@ async fn subscription_retries_statuses_until_success() {
         remaining
             .iter()
             .all(|event| matches!(event, Retry::Scheduled(progress)
-        if progress.upstream.http_status == Some(404)))
+        if progress.upstream.http_status == Some(503)))
     );
 }
 
@@ -1352,7 +1354,7 @@ async fn subscription_rejected_upgrade_honors_retry_after_and_remains_cancellabl
 #[tokio::test]
 async fn subscription_honors_rejection_hint_and_releases_session_on_cancel() {
     let (endpoint, peer) = server(|listener| {
-        http(&listener, "404 Not Found\r\nRetry-After: 30", "");
+        http(&listener, "503 Service Unavailable\r\nRetry-After: 30", "");
         http(&listener, "200 OK", &http_answer("next"));
     });
     let mut session = http_session(&endpoint).await;

@@ -201,24 +201,47 @@ async fn cold_restore_preserves_live_user_agent_and_separate_thought_ids() {
         .unwrap();
         let replay = transcript_replay(&session_id, &restored.transcript);
         let mut live_ids = Vec::new();
+        let mut live_content = HashMap::new();
+        let mut interrupted = Vec::new();
         for notification in recording.updates.lock().unwrap().iter() {
-            let (id, clear) = match &notification.update {
+            let id = match &notification.update {
                 wire::SessionUpdate::ToolCallUpdate(_) => {
                     panic!("discarded attempt published a tool")
                 }
-                wire::SessionUpdate::UserMessage(m) => (&m.message_id, false),
-                wire::SessionUpdate::AgentMessageChunk(m) => (&m.message_id, false),
-                wire::SessionUpdate::AgentThoughtChunk(m) => (&m.message_id, false),
-                wire::SessionUpdate::AgentMessage(m) => (&m.message_id, true),
-                wire::SessionUpdate::AgentThought(m) => (&m.message_id, true),
+                wire::SessionUpdate::AgentMessage(_) | wire::SessionUpdate::AgentThought(_) => {
+                    panic!("streamed content was overwritten")
+                }
+                wire::SessionUpdate::Notice(n)
+                    if n.title == "Response interrupted; replacement follows" =>
+                {
+                    // Only the final attempt is durable. The interrupted chunks stay visible live.
+                    assert!(replacement && interrupted.is_empty());
+                    assert_eq!(live_ids.len(), 5);
+                    interrupted = live_ids.split_off(1);
+                    continue;
+                }
+                wire::SessionUpdate::UserMessage(m) => {
+                    if let MaybeUndefined::Value(content) = &m.content {
+                        live_content.insert(m.message_id.clone(), content.clone());
+                    }
+                    &m.message_id
+                }
+                wire::SessionUpdate::AgentMessageChunk(m)
+                | wire::SessionUpdate::AgentThoughtChunk(m) => {
+                    live_content
+                        .entry(m.message_id.clone())
+                        .or_default()
+                        .push(m.content.clone());
+                    &m.message_id
+                }
                 _ => continue,
             };
-            if clear {
-                live_ids.retain(|existing| existing != id);
-            } else if !live_ids.contains(id) {
+            assert!(!interrupted.contains(id));
+            if !live_ids.contains(id) {
                 live_ids.push(id.clone());
             }
         }
+        assert_eq!(!interrupted.is_empty(), replacement);
         let replay_ids = replay
             .iter()
             .filter_map(|notification| match &notification.update {
@@ -228,30 +251,6 @@ async fn cold_restore_preserves_live_user_agent_and_separate_thought_ids() {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let mut live_content: HashMap<wire::MessageId, Vec<wire::ContentBlock>> = HashMap::new();
-        for notification in recording.updates.lock().unwrap().iter() {
-            match &notification.update {
-                wire::SessionUpdate::UserMessage(m) => {
-                    if let MaybeUndefined::Value(content) = &m.content {
-                        live_content.insert(m.message_id.clone(), content.clone());
-                    }
-                }
-                wire::SessionUpdate::AgentMessageChunk(m)
-                | wire::SessionUpdate::AgentThoughtChunk(m) => {
-                    live_content
-                        .entry(m.message_id.clone())
-                        .or_default()
-                        .push(m.content.clone());
-                }
-                wire::SessionUpdate::AgentMessage(m) => {
-                    live_content.remove(&m.message_id);
-                }
-                wire::SessionUpdate::AgentThought(m) => {
-                    live_content.remove(&m.message_id);
-                }
-                _ => {}
-            }
-        }
         for notification in &replay {
             let (id, content) = match &notification.update {
                 wire::SessionUpdate::UserMessage(m) => (&m.message_id, &m.content),

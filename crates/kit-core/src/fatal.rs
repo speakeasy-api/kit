@@ -439,6 +439,7 @@ fn provider_failure_code(reason: agentkit_loop::ProviderFailureReason) -> &'stat
         Reason::RetryDisabled => "retry_disabled",
         Reason::ReplayUnsafe => "replay_unsafe",
         Reason::Cancelled => "cancelled",
+        Reason::Stopped(stop) => stop.code(),
         _ => "provider_error",
     }
 }
@@ -1238,6 +1239,7 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let failure = ProviderFailure {
+            recovery_complete: true,
             route: ProviderRoute::OpenAiResponses,
             reason: ProviderFailureReason::RetryExhausted,
             last_attempt_reason: Some(ProviderFailureReason::IdleTimeout),
@@ -1270,6 +1272,7 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let failure = ProviderFailure {
+            recovery_complete: true,
             route: ProviderRoute::OpenAiResponses,
             reason: ProviderFailureReason::RetryExhausted,
             last_attempt_reason: None,
@@ -1309,6 +1312,7 @@ mod tests {
 
         let failure = |reason, last_attempt_reason, upstream, attempts| {
             LoopError::ProviderFailure(Box::new(ProviderFailure {
+                recovery_complete: true,
                 route: ProviderRoute::OpenAiChatGptResponses,
                 reason,
                 last_attempt_reason,

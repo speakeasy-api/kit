@@ -78,17 +78,6 @@ impl RequestBudget {
             .map_or_else(|| "unbounded".to_owned(), |seconds| seconds.to_string())
     }
 
-    /// A generation retry starts a new adapter request. Never restart an explicit
-    /// logical request budget after a provider has returned an error.
-    pub(crate) fn agent<M: agentkit_loop::ModelAdapter>(self) -> agentkit_loop::AgentBuilder<M> {
-        let builder = agentkit_loop::Agent::builder();
-        if self.0.is_none() {
-            builder.inference_recovery(agentkit_loop::InferenceRecoveryPolicy::unbounded())
-        } else {
-            builder
-        }
-    }
-
     /// Set once at process startup, before creating any provider or child.
     pub fn initialize(self) -> Result<(), String> {
         match BUDGET.set(self) {
@@ -185,9 +174,6 @@ mod tests {
             RequestBudget::try_from(30).unwrap(),
         ] {
             let original = budget.subscription_resilience().retry_budget;
-            let retries = budget
-                .inference_client(reqwest::Client::new())
-                .retries_upstream_failures();
             RequestBudget::during_preparation(300, async {
                 assert_eq!(budget.compaction_seconds(), 300);
                 assert_eq!(budget.resilience().retry_budget, Duration::from_secs(300));
@@ -195,12 +181,7 @@ mod tests {
                     budget.subscription_resilience().retry_budget,
                     Duration::from_secs(300)
                 );
-                assert_eq!(
-                    budget
-                        .inference_client(reqwest::Client::new())
-                        .retries_upstream_failures(),
-                    retries
-                );
+                assert_eq!(budget.resilience().max_retries, usize::MAX);
             })
             .await;
             assert_eq!(budget.subscription_resilience().retry_budget, original);
@@ -214,8 +195,7 @@ mod tests {
         assert!(default.is_unbounded());
         for (budget, idle_seconds) in [(budget, 300), (RequestBudget::try_from(60).unwrap(), 30)] {
             let api = budget.resilience();
-            let client = budget.inference_client(reqwest::Client::new());
-            assert!(client.retries_upstream_failures());
+            assert_eq!(api.max_retries, usize::MAX);
             let subscription = budget.subscription_resilience();
             assert_eq!(api.retry_budget, subscription.retry_budget);
             for policy in [api, subscription] {

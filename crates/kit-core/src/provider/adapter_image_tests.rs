@@ -172,7 +172,8 @@ async fn capture_wire<P: CompletionsProvider + 'static>(
     request: TurnRequest,
 ) -> Value {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let adapter = CompletionsAdapter::with_client(provider, Http::new(CaptureClient(tx)));
+    let adapter = CompletionsAdapter::with_client(provider, Http::new(CaptureClient(tx)))
+        .with_resilience(agentkit_http::ResilienceConfig::no_retries());
     let mut session = adapter
         .start_session(SessionConfig::new("projection"))
         .await
