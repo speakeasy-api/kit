@@ -581,7 +581,9 @@ async fn subscription_retries_one_malformed_stream_and_replaces_partial_output_o
                                 assert_eq!(
                                     failure.reason,
                                     if partial {
-                                        Failure::Protocol
+                                        Failure::Stopped(
+                                            agentkit_loop::inference::StopReason::OutputIrrevocable,
+                                        )
                                     } else {
                                         Failure::RetryExhausted
                                     }

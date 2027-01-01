@@ -226,7 +226,7 @@ impl<A: ModelAdapter> ModelAdapter for Adapter<A> {
     }
 }
 impl<S: ModelSession> ModelSession for Session<S> {
-    type Turn = Turn<S::Turn>;
+    type Turn = Turn<agentkit_loop::ManagedTurn<S::Turn>>;
     fn set_retry_observer(&mut self, observer: Option<Arc<dyn RetryObserver>>) {
         self.inner.set_retry_observer(observer);
     }
@@ -235,8 +235,15 @@ impl<S: ModelSession> ModelSession for Session<S> {
         request: TurnRequest,
         cancellation: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
+        let delivery = if self.enabled {
+            agentkit_loop::OutputDelivery::Reconcile {
+                max_bytes: 1024 * 1024,
+            }
+        } else {
+            agentkit_loop::OutputDelivery::Irreversible
+        };
         Ok(Turn {
-            inner: self.inner.begin_turn(request, cancellation).await?,
+            inner: delivery.wrap(self.inner.begin_turn(request, cancellation).await?),
             identity: self.enabled.then(Identity::new),
             pending: VecDeque::new(),
         })

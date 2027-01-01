@@ -21,8 +21,14 @@ struct Model {
     release: Arc<Notify>,
     turn: usize,
     answers: [&'static str; 2],
-    fail_foreground: bool,
+    interruption: Interruption,
     follow_up: crate::modes::FollowUp,
+}
+#[derive(Clone, Copy)]
+enum Interruption {
+    None,
+    Replayable,
+    Irrevocable,
 }
 struct Turn(VecDeque<ModelTurnEvent>);
 
@@ -53,28 +59,42 @@ impl ModelSession for Model {
                 (vec![item], FinishReason::ToolCall, Some(call))
             }
             2 => {
-                // This model turn is now in progress. Finish the tool and wait
-                // for the manager to publish its queued loop update BEFORE
-                // returning the foreground response. No scheduling sleeps.
-                self.release.notify_one();
-                loop {
-                    if matches!(
-                        self.tasks.next_event().await,
-                        Some(agentkit_task_manager::TaskEvent::Completed(_, _))
-                    ) {
-                        break;
+                if !self.tasks.list_running().await.is_empty() {
+                    // This model turn is now in progress. Finish the tool and wait
+                    // for the manager to publish its queued loop update BEFORE
+                    // returning the foreground response. No scheduling sleeps.
+                    self.release.notify_one();
+                    loop {
+                        if matches!(
+                            self.tasks.next_event().await,
+                            Some(agentkit_task_manager::TaskEvent::Completed(_, _))
+                        ) {
+                            break;
+                        }
                     }
+                    assert!(self.tasks.list_running().await.is_empty());
                 }
-                assert!(self.tasks.list_running().await.is_empty());
-                if self.fail_foreground {
-                    crate::ExecutionModes {
-                        persistent: true,
-                        ..Default::default()
+                match self.interruption {
+                    Interruption::Replayable => {
+                        self.interruption = Interruption::None;
+                        self.turn -= 1;
+                        return Ok(Turn(VecDeque::new())); // premature EOF
                     }
-                    .apply(&mut request);
-                    return Err(LoopError::Provider(
-                        "protocol error: interrupted stream".into(),
-                    ));
+                    Interruption::Irrevocable => {
+                        crate::ExecutionModes {
+                            persistent: true,
+                            ..Default::default()
+                        }
+                        .apply(&mut request);
+                        let mut error =
+                            agentkit_loop::inference::StopReason::OutputIrrevocable.error();
+                        if let LoopError::ProviderFailure(failure) = &mut error {
+                            failure.last_attempt_reason =
+                                Some(agentkit_loop::ProviderFailureReason::Protocol);
+                        }
+                        return Err(error);
+                    }
+                    Interruption::None => {}
                 }
                 (
                     vec![Item::text(ItemKind::Assistant, self.answers[0])],
@@ -234,7 +254,7 @@ async fn last_completion_queued_during_final_turn_is_not_lost() {
         detached_reply(
             ["", "resumed final answer"],
             crate::modes::FollowUp::Off,
-            false
+            Interruption::None
         )
         .await,
         "resumed final answer"
@@ -243,7 +263,7 @@ async fn last_completion_queued_during_final_turn_is_not_lost() {
         detached_reply(
             ["foreground answer", ""],
             crate::modes::FollowUp::Off,
-            false
+            Interruption::None
         )
         .await,
         "foreground answer"
@@ -256,7 +276,7 @@ async fn persistent_worker_receives_queued_result_before_discovery() {
         detached_reply(
             ["waiting", "processed result"],
             crate::modes::FollowUp::Persistent,
-            false
+            Interruption::None
         )
         .await,
         "processed result"
@@ -266,15 +286,66 @@ async fn persistent_worker_receives_queued_result_before_discovery() {
 #[tokio::test]
 async fn persistent_headless_protocol_error_consumes_queued_result() {
     assert_eq!(
-        detached_reply(["", "recovered"], crate::modes::FollowUp::Persistent, true).await,
+        detached_reply(
+            ["waiting", "recovered"],
+            crate::modes::FollowUp::Persistent,
+            Interruption::Replayable
+        )
+        .await,
         "recovered"
+    );
+}
+
+#[tokio::test]
+async fn persistent_headless_irrevocable_output_requires_a_detached_result() {
+    assert_eq!(
+        detached_reply(
+            ["waiting", "recovered"],
+            crate::modes::FollowUp::Persistent,
+            Interruption::Irrevocable
+        )
+        .await,
+        "recovered"
+    );
+
+    let manager = AsyncTaskManager::new();
+    let tasks = manager.handle();
+    let mut driver = Agent::builder()
+        .model(Model {
+            tasks: tasks.clone(),
+            release: Arc::new(Notify::new()),
+            turn: 1, // Skip the tool call: no detached result can arrive.
+            answers: ["", ""],
+            interruption: Interruption::Irrevocable,
+            follow_up: crate::modes::FollowUp::Persistent,
+        })
+        .task_manager(manager)
+        .input(vec![Item::text(ItemKind::User, "start")])
+        .build()
+        .unwrap()
+        .start(SessionConfig::new("empty-probe").without_cache())
+        .await
+        .unwrap();
+    let error = drive_with_tasks(&mut driver, Some(&tasks), None)
+        .await
+        .unwrap_err();
+    let failure = error.provider_failure().unwrap();
+    assert_eq!(
+        failure.reason,
+        agentkit_loop::ProviderFailureReason::Stopped(
+            agentkit_loop::inference::StopReason::OutputIrrevocable
+        )
+    );
+    assert_eq!(
+        failure.last_attempt_reason,
+        Some(agentkit_loop::ProviderFailureReason::Protocol)
     );
 }
 
 async fn detached_reply(
     answers: [&'static str; 2],
     follow_up: crate::modes::FollowUp,
-    fail_foreground: bool,
+    interruption: Interruption,
 ) -> String {
     let manager = AsyncTaskManager::new()
         .routing(|_: &ToolRequest| RoutingDecision::ForegroundThenDetachAfter(Duration::ZERO));
@@ -297,7 +368,7 @@ async fn detached_reply(
             release,
             turn: 0,
             answers,
-            fail_foreground,
+            interruption,
             follow_up,
         })
         .add_tool_source(tools)
@@ -461,7 +532,7 @@ impl ModelSession for FailingFollowUp {
             return Err(if self.cancel {
                 LoopError::Cancelled
             } else {
-                LoopError::Provider("rate limited".into())
+                agentkit_loop::inference::StopReason::QuotaUnavailable.error()
             });
         };
         let text = if finish_reason == FinishReason::Completed {
@@ -514,7 +585,7 @@ async fn persistent_failure_is_not_a_successful_completion() {
     ] {
         assert!(matches!(
             failing_follow_up("Updated the file.", responses, false).await,
-            Err(LoopError::Provider(_))
+            Err(LoopError::Provider(_) | LoopError::ProviderFailure(_))
         ));
     }
     assert!(matches!(

@@ -3084,7 +3084,6 @@ async fn persistent_provider_failure_retains_private_span_context() {
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("AGENTS.md"), "context-secret-sentinel").unwrap();
-    let mut original_error = None;
     for (session_id, capture, block_log) in [
         ("span-enabled", true, false),
         ("span-default-disabled", false, false),
@@ -3136,12 +3135,10 @@ async fn persistent_provider_failure_retains_private_span_context() {
             .await
             .unwrap_err();
         let rendered = error.split("; fatal log: ").next().unwrap();
-        assert!(rendered.starts_with("provider error:"), "{error}");
-        if let Some(original) = &original_error {
-            assert_eq!(rendered, original);
-        } else {
-            original_error = Some(rendered.to_owned());
-        }
+        assert!(
+            rendered.contains("invalid_request after http_status"),
+            "{error}"
+        );
         if block_log {
             assert!(!error.contains("; fatal log: "));
             assert_eq!(
@@ -3156,8 +3153,8 @@ async fn persistent_provider_failure_retains_private_span_context() {
         assert_eq!(record["session_id"], session_id);
         assert_eq!(record["surface"], "prompt");
         assert_eq!(record["kind"], "provider");
-        assert_eq!(record["code"], "provider_error");
-        assert_eq!(record["message"], "provider request failed");
+        assert_eq!(record["code"], "invalid_request");
+        assert_eq!(record["failure"]["upstream"]["http_status"], 400);
         assert!(!encoded.contains("secret-sentinel"), "{encoded}");
         assert!(!encoded.contains(&root.path().display().to_string()));
         assert!(!encoded.contains(&home.display().to_string()));

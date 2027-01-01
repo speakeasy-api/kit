@@ -50,7 +50,7 @@ impl ModelSession for FixtureSession {
         _: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         if self.0 {
-            return Err(LoopError::Provider("fixture final failure".into()));
+            return Err(agentkit_loop::inference::StopReason::InvalidInput.error());
         }
         self.0 = true;
         let call = ToolCallPart::new("probe-call", "probe", json!({}));
@@ -171,7 +171,9 @@ async fn async_manager_does_not_retain_invocation_ancestry() {
     }
     .instrument(root.clone())
     .await;
-    assert!(matches!(error, LoopError::Provider(message) if message == "fixture final failure"));
+    assert!(
+        matches!(error, LoopError::ProviderFailure(f) if f.reason==agentkit_loop::ProviderFailureReason::InvalidRequest)
+    );
     assert!(executed.load(Ordering::SeqCst));
     let snapshot = snapshot(&root).expect("operation retains history at the actual error boundary");
     assert!(snapshot.valid());

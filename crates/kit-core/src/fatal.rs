@@ -62,6 +62,32 @@ struct FatalRecord {
     span_context: Option<crate::telemetry::error_spans::Snapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<agentkit_loop::ProviderFailure>,
+    // Older schema-2 readers reject unknown nested enums but ignore new fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure_detail: Option<agentkit_loop::ProviderFailure>,
+}
+
+fn schema_two_failure(
+    mut failure: agentkit_loop::ProviderFailure,
+) -> Option<agentkit_loop::ProviderFailure> {
+    use agentkit_loop::{ProviderFailureReason::Stopped, ProviderRoute};
+
+    // There is no honest legacy equivalent for a new terminal reason.
+    if matches!(failure.reason, Stopped(_)) {
+        return None;
+    }
+    if matches!(failure.last_attempt_reason, Some(Stopped(_))) {
+        failure.last_attempt_reason = None;
+    }
+    if !matches!(
+        failure.route,
+        ProviderRoute::OpenAiResponses
+            | ProviderRoute::OpenAiChatGptResponses
+            | ProviderRoute::Gemini
+    ) {
+        failure.route = ProviderRoute::Unknown;
+    }
+    Some(failure)
 }
 
 fn deserialize_span_context<'de, D: serde::Deserializer<'de>>(
@@ -305,7 +331,7 @@ fn latest_cause_in(base: &Path, session_id: &str, (since, until): (u64, u64)) ->
         return None;
     }
     let mut cause = format!("{} ({})", record.message, record.code);
-    if let Some(failure) = record.failure {
+    if let Some(failure) = record.failure_detail.or(record.failure) {
         cause.push_str(&format!("; reason {:?}", failure.reason));
         if let Some(last) = failure.last_attempt_reason {
             cause.push_str(&format!(", last attempt {last:?}"));
@@ -439,6 +465,7 @@ fn provider_failure_code(reason: agentkit_loop::ProviderFailureReason) -> &'stat
         Reason::RetryDisabled => "retry_disabled",
         Reason::ReplayUnsafe => "replay_unsafe",
         Reason::Cancelled => "cancelled",
+        Reason::Stopped(stop) => stop.code(),
         _ => "provider_error",
     }
 }
@@ -756,6 +783,7 @@ fn write_record(
         std::process::id(),
         NEXT_EVENT.fetch_add(1, Ordering::Relaxed)
     );
+    let legacy_failure = failure.copied().and_then(schema_two_failure);
     let mut record = FatalRecord {
         schema_version: SCHEMA_VERSION,
         event_id: event_id.clone(),
@@ -768,7 +796,10 @@ fn write_record(
         message: bounded(message),
         diagnostics: diagnostics.filter(|value| value.valid()).cloned(),
         span_context: crate::telemetry::error_spans::snapshot(&tracing::Span::current()),
-        failure: failure.copied(),
+        failure: legacy_failure,
+        failure_detail: failure
+            .copied()
+            .filter(|value| Some(*value) != legacy_failure),
     };
     let mut bytes = serde_json::to_vec_pretty(&record)
         .map_err(|error| format!("could not encode fatal error log: {error}"))?;
@@ -1238,6 +1269,7 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let failure = ProviderFailure {
+            recovery_complete: true,
             route: ProviderRoute::OpenAiResponses,
             reason: ProviderFailureReason::RetryExhausted,
             last_attempt_reason: Some(ProviderFailureReason::IdleTimeout),
@@ -1265,11 +1297,126 @@ mod tests {
     }
 
     #[test]
+    fn new_failure_variants_keep_schema_two_readable() {
+        use agentkit_loop::{
+            ProviderFailure, ProviderFailureReason as Reason, ProviderRoute, inference::StopReason,
+        };
+
+        // Subset of the old reader covering the routes and reasons in this fixture.
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum OldReason {
+            HttpStatus,
+            RetryExhausted,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum OldRoute {
+            Unknown,
+        }
+        #[derive(serde::Deserialize)]
+        struct OldFailure {
+            route: OldRoute,
+            reason: OldReason,
+            last_attempt_reason: Option<OldReason>,
+        }
+        #[derive(serde::Deserialize)]
+        struct OldRecord {
+            schema_version: u64,
+            code: String,
+            message: String,
+            failure: Option<OldFailure>,
+        }
+
+        let stop = Reason::Stopped(StopReason::QuotaUnavailable);
+        for (route, reason, last, expected_code) in [
+            (
+                ProviderRoute::Unknown,
+                stop,
+                Reason::HttpStatus,
+                "quota_unavailable",
+            ),
+            (
+                ProviderRoute::Unknown,
+                Reason::RetryExhausted,
+                stop,
+                "retry_exhausted",
+            ),
+            (
+                ProviderRoute::Anthropic,
+                Reason::RetryExhausted,
+                Reason::HttpStatus,
+                "retry_exhausted",
+            ),
+            (
+                ProviderRoute::Unknown,
+                Reason::RetryExhausted,
+                Reason::HttpStatus,
+                "retry_exhausted",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let failure = ProviderFailure {
+                recovery_complete: true,
+                route,
+                reason,
+                last_attempt_reason: Some(last),
+                upstream: Default::default(),
+                accounting: Default::default(),
+            };
+            let (kind, code, message, _) =
+                classify(&LoopError::ProviderFailure(Box::new(failure))).unwrap();
+            let path = super::write_record(
+                root.path(),
+                "session-1",
+                Surface::Acp,
+                kind,
+                code,
+                &message,
+                None,
+                Some(&failure),
+            )
+            .unwrap();
+            let bytes = fs::read(&path).unwrap();
+            let old: OldRecord = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(old.schema_version, 2);
+            assert_eq!(old.code, expected_code);
+            assert_eq!(old.message, message);
+            let current: FatalRecord = serde_json::from_slice(&bytes).unwrap();
+            if reason == stop {
+                assert!(old.failure.is_none());
+            } else {
+                let legacy = old.failure.unwrap();
+                assert!(matches!(legacy.route, OldRoute::Unknown));
+                assert!(matches!(legacy.reason, OldReason::RetryExhausted));
+                assert_eq!(
+                    matches!(legacy.last_attempt_reason, Some(OldReason::HttpStatus)),
+                    last != stop
+                );
+            }
+            assert_eq!(
+                current.failure_detail,
+                (route != ProviderRoute::Unknown || reason == stop || last == stop)
+                    .then_some(failure)
+            );
+            let cause = super::latest_cause_in(root.path(), "session-1", (0, u64::MAX)).unwrap();
+            assert!(cause.contains(&format!("reason {reason:?}, last attempt {last:?}")));
+            assert!(cause.contains(path.to_str().unwrap()));
+            if reason == stop {
+                let mut malformed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                malformed["failure_detail"]["reason"] = json!({"stopped": "untrusted text"});
+                assert!(serde_json::from_value::<FatalRecord>(malformed).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn latest_cause_is_limited_to_the_failing_turn() {
         use agentkit_loop::{ProviderFailure, ProviderFailureReason, ProviderRoute};
 
         let root = tempfile::tempdir().unwrap();
         let failure = ProviderFailure {
+            recovery_complete: true,
             route: ProviderRoute::OpenAiResponses,
             reason: ProviderFailureReason::RetryExhausted,
             last_attempt_reason: None,
@@ -1309,6 +1456,7 @@ mod tests {
 
         let failure = |reason, last_attempt_reason, upstream, attempts| {
             LoopError::ProviderFailure(Box::new(ProviderFailure {
+                recovery_complete: true,
                 route: ProviderRoute::OpenAiChatGptResponses,
                 reason,
                 last_attempt_reason,

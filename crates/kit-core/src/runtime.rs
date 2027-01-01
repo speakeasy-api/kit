@@ -2694,8 +2694,7 @@ impl Runtime {
             } else {
                 SessionStartInputTrigger::Startup
             };
-            let mut builder = crate::request_budget::RequestBudget::current()
-                .agent()
+            let mut builder = agentkit_loop::Agent::builder()
                 .context_recovery(ContextRecoveryPolicy {
                     max_attempts: 3,
                     budget: Duration::from_secs(
@@ -2900,8 +2899,7 @@ impl Runtime {
         let task_manager = background_task_manager();
         let tasks = task_manager.handle();
         let background_jobs = BackgroundJobs::default();
-        let builder = crate::request_budget::RequestBudget::current()
-            .agent()
+        let builder = agentkit_loop::Agent::builder()
             .context_recovery(ContextRecoveryPolicy {
                 max_attempts: 3,
                 budget: Duration::from_secs(
@@ -3404,8 +3402,7 @@ impl Runtime {
         } else {
             SessionStartInputTrigger::Startup
         };
-        let mut builder = crate::request_budget::RequestBudget::current()
-            .agent()
+        let mut builder = agentkit_loop::Agent::builder()
             .context_recovery(ContextRecoveryPolicy {
                 max_attempts: 3,
                 budget: Duration::from_secs(
@@ -5378,7 +5375,7 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
             Err(error)
                 if tasks.is_some()
                     && protocol_error.is_none()
-                    && assignment.recoverable(&error) =>
+                    && assignment.can_probe_detached(&error) =>
             {
                 // Probe for detached work without ever replaying the user's input.
                 protocol_error = Some(error);

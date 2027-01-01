@@ -6558,6 +6558,7 @@ mod tests {
                 if !self.0 {
                     self.0 = true;
                     return Err(LoopError::ProviderFailure(Box::new(ProviderFailure {
+                        recovery_complete: true,
                         route: ProviderRoute::Unknown,
                         reason: ProviderFailureReason::InvalidRequest,
                         last_attempt_reason: None,

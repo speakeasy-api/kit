@@ -237,14 +237,14 @@ impl AcpSessionUpdateSink for ConnectionSink {
 // user callbacks, backend calls, awaits, or fallible external commits under this
 // guard. Each ID is optional and each collection remains valid independently;
 // pending IDs are only hints for the next synchronous notification. The part
-// maps own presentation IDs, independent of durable file state. Clear/reset retire a
-// generation before sending best-effort clears outside the lock. Sink failure
+// maps own presentation IDs, independent of durable file state. Retire the
+// generation before sending clears and notices outside the lock. Sink failure
 // does not resurrect it. Thus poison recovery preserves these local invariants,
 // not a promise of atomic delivery to the remote client.
 #[derive(Default)]
 struct CurrentReplacementMessages {
-    agent: Option<wire::MessageId>,
-    thoughts: Vec<wire::MessageId>,
+    agents: std::collections::HashSet<wire::MessageId>,
+    thoughts: std::collections::HashSet<wire::MessageId>,
     thought_parts: HashMap<PartId, wire::MessageId>,
     pending_thought: Option<wire::MessageId>,
     stable_parts: HashMap<PartId, wire::MessageId>,
@@ -364,7 +364,7 @@ impl<S> ResponseReplacementSink<S> {
                 } else if let Some(replacement) = current.replacement.as_mut() {
                     chunk.message_id = replacement.message_id(ReplacementMessageKind::Agent);
                 }
-                current.agent = Some(chunk.message_id.clone());
+                current.agents.insert(chunk.message_id.clone());
             }
             wire::SessionUpdate::AgentThoughtChunk(chunk) => {
                 if let Some(message_id) = current.pending_thought.take() {
@@ -372,58 +372,22 @@ impl<S> ResponseReplacementSink<S> {
                 } else if let Some(replacement) = current.replacement.as_mut() {
                     chunk.message_id = replacement.message_id(ReplacementMessageKind::Thought);
                 }
-                if current.thoughts.last() != Some(&chunk.message_id)
-                    && !current.thoughts.contains(&chunk.message_id)
-                {
-                    current.thoughts.push(chunk.message_id.clone());
-                }
+                current.thoughts.insert(chunk.message_id.clone());
             }
             _ => {}
         }
     }
 
-    fn reset(&self) {
-        *self
+    fn retire(&self, replacement: Option<ReplacementGeneration>) -> CurrentReplacementMessages {
+        let next = CurrentReplacementMessages {
+            replacement,
+            ..Default::default()
+        };
+        let mut current = self
             .current
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = CurrentReplacementMessages::default();
-    }
-}
-
-impl<S: AcpSessionUpdateSink> ResponseReplacementSink<S> {
-    fn clear_current(&self, session_id: &wire::SessionId) -> Vec<Result<(), AcpRuntimeError>> {
-        let (agent, thoughts) = {
-            let mut current = self
-                .current
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let agent = current.agent.take();
-            let thoughts = std::mem::take(&mut current.thoughts);
-            current.thought_parts.clear();
-            current.stable_parts.clear();
-            current.pending_agent = None;
-            current.pending_thought = None;
-            current.replacement = Some(ReplacementGeneration::new());
-            (agent, thoughts)
-        };
-        let mut results = Vec::with_capacity(usize::from(agent.is_some()) + thoughts.len());
-        if let Some(message_id) = agent {
-            results.push(self.inner.update(wire::UpdateSessionNotification::new(
-                session_id.clone(),
-                wire::SessionUpdate::AgentMessage(
-                    wire::AgentMessage::new(message_id).content(Vec::new()),
-                ),
-            )));
-        }
-        for message_id in thoughts {
-            results.push(self.inner.update(wire::UpdateSessionNotification::new(
-                session_id.clone(),
-                wire::SessionUpdate::AgentThought(
-                    wire::AgentThought::new(message_id).content(Vec::new()),
-                ),
-            )));
-        }
-        results
+            .unwrap_or_else(|error| error.into_inner());
+        std::mem::replace(&mut *current, next)
     }
 }
 
@@ -577,12 +541,33 @@ fn notify_hook_message(
 }
 
 impl<S: AcpSessionUpdateSink> ResponseReplacementObserver<S> {
-    fn clear_current(&self) {
-        for result in self.sink.clear_current(&self.session_id) {
-            if let Err(error) = result {
-                tracing::debug!(%error, "failed to queue ACP v2 session update");
-            }
+    fn interrupt_current(&self) {
+        let retired = self.sink.retire(Some(ReplacementGeneration::new()));
+        if retired.agents.is_empty() && retired.thoughts.is_empty() {
+            return;
         }
+        let send = |update| {
+            if let Err(error) = self.sink.inner.update(wire::UpdateSessionNotification::new(
+                self.session_id.clone(),
+                update,
+            )) {
+                tracing::debug!(%error, "failed to queue ACP v2 interruption update");
+            }
+        };
+        for id in retired.agents {
+            send(wire::SessionUpdate::AgentMessage(
+                wire::AgentMessage::new(id).content(Vec::new()),
+            ));
+        }
+        for id in retired.thoughts {
+            send(wire::SessionUpdate::AgentThought(
+                wire::AgentThought::new(id).content(Vec::new()),
+            ));
+        }
+        send(wire::SessionUpdate::Notice(wire::Notice::new(
+            wire::NoticeSeverity::Warning,
+            "Response interrupted",
+        )));
     }
 }
 
@@ -651,10 +636,9 @@ where
             }
             return;
         }
-        // A cancelled turn leaves its last streamed attempt visible. Only an explicit
-        // supersession event proves that the current attempt is stale and must be cleared.
+        // Cancellation leaves the last attempt visible without announcing a replacement.
         if matches!(&event.event, AgentEvent::ResponseAttemptSuperseded) {
-            self.clear_current();
+            self.interrupt_current();
             return;
         }
         if matches!(
@@ -664,7 +648,7 @@ where
                 | AgentEvent::ToolExecutionStarted(_)
                 | AgentEvent::ToolResultReceived(_)
         ) {
-            self.sink.reset();
+            self.sink.retire(None);
         }
         if let AgentEvent::ContentDelta(delta) = &event.event {
             self.sink.prepare_content_delta(delta);
@@ -5264,6 +5248,7 @@ mod tests {
                 }
             } else {
                 ProviderRetryEvent::Stopped(ProviderFailure {
+                    recovery_complete: true,
                     last_attempt_reason: None,
                     route: ProviderRoute::OpenAiChatGptResponses,
                     reason: ProviderFailureReason::RetryExhausted,
@@ -5279,7 +5264,7 @@ mod tests {
                 });
             }
             // Retry notices must not become tracked response content that a
-            // supersession clears or replaces with an empty model message.
+            // supersession marks as interrupted.
             observer.handle_event(&ObservedEvent {
                 session_id: Arc::new(loop_id.clone()),
                 event: AgentEvent::ResponseAttemptSuperseded,
@@ -5442,7 +5427,7 @@ mod tests {
         hooks
             .compact_before(&session_id.to_string(), &[], true, "summarize", None)
             .await;
-        observer.clear_current();
+        observer.interrupt_current();
         let updates = recording.updates.lock().unwrap();
         assert_eq!(updates.len(), 2);
         for (notification, title) in updates
@@ -5781,7 +5766,7 @@ mod tests {
     }
 
     #[test]
-    fn response_replacement_clears_and_remaps_message_ids_in_new_chunk_order() {
+    fn response_replacement_interrupts_and_remaps_message_ids_in_new_chunk_order() {
         let integration = AcpIntegration::default();
         let recording = RecordingSink::default();
         let sink = ResponseReplacementSink::new(recording.clone());
@@ -5852,7 +5837,7 @@ mod tests {
             wire::SessionUpdate::StateUpdate(wire::StateUpdate::Running(_))
         ));
         let updates = &recorded[1..];
-        assert_eq!(updates.len(), 6);
+        assert_eq!(updates.len(), 7);
         let stale_message_id = match &updates[0].update {
             wire::SessionUpdate::AgentMessageChunk(chunk) => chunk.message_id.clone(),
             update => panic!("expected stale message chunk, got {update:?}"),
@@ -5863,22 +5848,28 @@ mod tests {
                 if message.message_id == stale_message_id
                     && message.content.value().is_some_and(Vec::is_empty)
         ));
-        let thought_id = match &updates[2].update {
+        assert!(matches!(
+            &updates[2].update,
+            wire::SessionUpdate::Notice(notice)
+                if notice.severity == wire::NoticeSeverity::Warning
+                    && notice.title == "Response interrupted"
+        ));
+        let thought_id = match &updates[3].update {
             wire::SessionUpdate::AgentThoughtChunk(chunk) => chunk.message_id.clone(),
             update => panic!("expected replacement thought chunk, got {update:?}"),
         };
         assert!(matches!(
-            &updates[3].update,
+            &updates[4].update,
             wire::SessionUpdate::AgentThoughtChunk(chunk) if chunk.message_id == thought_id
         ));
-        let replacement_message_id = match &updates[4].update {
+        let replacement_message_id = match &updates[5].update {
             wire::SessionUpdate::AgentMessageChunk(chunk) => chunk.message_id.clone(),
             update => panic!("expected replacement message chunk, got {update:?}"),
         };
         assert_ne!(replacement_message_id, stale_message_id);
         assert_ne!(replacement_message_id, thought_id);
         assert!(matches!(
-            &updates[5].update,
+            &updates[6].update,
             wire::SessionUpdate::AgentMessageChunk(chunk)
                 if chunk.message_id == replacement_message_id
         ));
@@ -5899,21 +5890,22 @@ mod tests {
             wire::SessionUpdate::StateUpdate(wire::StateUpdate::Running(_))
         ));
         let updates = &recorded[1..];
-        assert_eq!(updates.len(), 9);
+        assert_eq!(updates.len(), 11);
         assert!(matches!(
-            &updates[6].update,
+            &updates[7].update,
             wire::SessionUpdate::AgentMessage(message)
                 if message.message_id == replacement_message_id
                     && message.content.value().is_some_and(Vec::is_empty)
         ));
         assert!(matches!(
-            &updates[7].update,
+            &updates[8].update,
             wire::SessionUpdate::AgentThought(message)
                 if message.message_id == thought_id
                     && message.content.value().is_some_and(Vec::is_empty)
         ));
+        assert_eq!(updates[9].update, updates[2].update);
         assert!(matches!(
-            &updates[8].update,
+            &updates[10].update,
             wire::SessionUpdate::AgentMessageChunk(chunk)
                 if chunk.message_id != replacement_message_id
                     && chunk.message_id != stale_message_id
@@ -5925,7 +5917,7 @@ mod tests {
             turn_id: agentkit_core::TurnId::new("turn-2"),
         });
         emit(AgentEvent::ResponseAttemptSuperseded);
-        assert_eq!(recording.updates.lock().unwrap().len(), 10);
+        assert_eq!(recording.updates.lock().unwrap().len(), 12);
     }
 
     #[test]
@@ -6248,7 +6240,9 @@ mod tests {
                         metadata: MetadataMap::new(),
                     }))]),
                 }),
-                TestOutcome::ProviderError => Err(LoopError::Provider("provider failed".into())),
+                TestOutcome::ProviderError => {
+                    Err(LoopError::InvalidState("provider failed".into()))
+                }
             }
         }
     }
@@ -8159,150 +8153,113 @@ mod tests {
         assert_eq!(turns.load(Ordering::Relaxed), 1);
     }
 
-    #[tokio::test]
-    async fn autonomous_no_work_emits_no_state_transition() {
-        let integration = AcpIntegration::default();
-        let recording = RecordingSink::default();
-        let sink = ResponseReplacementSink::new(recording.clone());
-        let session_id = wire::SessionId::new("autonomous-no-work");
-        let activity = native_activity(session_id.clone(), sink.clone());
-        let handle = integration
-            .bind_session(AcpSessionBinding::new(
-                session_id.clone(),
-                SessionId::new("autonomous_no_work_emits_no_state_transition-loop"),
-                sink.clone(),
-            ))
-            .unwrap();
-        let turns = Arc::new(AtomicU64::new(0));
-        let observer = ResponseReplacementObserver::new(
-            integration.clone(),
-            sink.clone(),
-            session_id.clone(),
-            activity.clone(),
-        );
-        let mut driver = Agent::builder()
-            .model(TestAdapter {
-                outcome: TestOutcome::Content,
-                turns: turns.clone(),
-                interrupt: None,
-            })
-            .observer(observer)
-            .build()
-            .unwrap()
-            .start(
-                SessionConfig::new(SessionId::new(
-                    "autonomous_no_work_emits_no_state_transition-loop",
+    struct AutonomousTurn {
+        integration: AcpIntegration,
+        recording: RecordingSink,
+        sink: ResponseReplacementSink<RecordingSink>,
+        session_id: wire::SessionId,
+        activity: SessionActivity,
+        handle: AcpSessionHandle,
+        turns: Arc<AtomicU64>,
+        driver: LoopDriver<TestSession>,
+        busy: AtomicBool,
+    }
+
+    impl AutonomousTurn {
+        async fn new(outcome: TestOutcome, interrupt: bool) -> Self {
+            let integration = AcpIntegration::default();
+            let recording = RecordingSink::default();
+            let sink = ResponseReplacementSink::new(recording.clone());
+            let session_id = wire::SessionId::new("autonomous");
+            let activity = native_activity(session_id.clone(), sink.clone());
+            let loop_id = SessionId::new("autonomous-loop");
+            let handle = integration
+                .bind_session(AcpSessionBinding::new(
+                    session_id.clone(),
+                    loop_id.clone(),
+                    sink.clone(),
                 ))
-                .without_cache(),
+                .unwrap();
+            let turns = Arc::new(AtomicU64::new(0));
+            let observer = ResponseReplacementObserver::new(
+                integration.clone(),
+                sink.clone(),
+                session_id.clone(),
+                activity.clone(),
+            );
+            let driver = Agent::builder()
+                .model(TestAdapter {
+                    outcome,
+                    turns: turns.clone(),
+                    interrupt: interrupt.then(|| handle.clone()),
+                })
+                .observer(observer)
+                .build()
+                .unwrap()
+                .start(SessionConfig::new(loop_id))
+                .await
+                .unwrap();
+            Self {
+                integration,
+                recording,
+                sink,
+                session_id,
+                activity,
+                handle,
+                turns,
+                driver,
+                busy: AtomicBool::new(false),
+            }
+        }
+        async fn drive(&mut self) -> Result<(), AcpRuntimeError> {
+            drive_autonomous(
+                TurnContext {
+                    session_id: &self.session_id,
+                    integration: &self.integration,
+                    handle: &self.handle,
+                    sink: &self.sink,
+                    activity: &self.activity,
+                },
+                &self.busy,
+                &mut self.driver,
+                &mut SessionCursorTracker::default(),
+                None,
+                self.handle.cancellation_handle().checkpoint(),
             )
             .await
-            .unwrap();
-        let busy = AtomicBool::new(false);
+        }
+        async fn notify(&mut self) -> Result<(), AcpRuntimeError> {
+            self.driver
+                .submit_input(vec![Item::notification("background event")])
+                .unwrap();
+            self.drive().await
+        }
+    }
 
-        drive_autonomous(
-            TurnContext {
-                session_id: &session_id,
-                integration: &integration,
-                handle: &handle,
-                sink: &sink,
-                activity: &activity,
-            },
-            &busy,
-            &mut driver,
-            &mut SessionCursorTracker::default(),
-            None,
-            handle.cancellation_handle().checkpoint(),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(turns.load(Ordering::Relaxed), 0);
-        assert!(!busy.load(Ordering::Relaxed));
-        assert_eq!(recording.flushes.load(Ordering::Relaxed), 1);
-        assert!(recording.updates.lock().unwrap().is_empty());
+    #[tokio::test]
+    async fn autonomous_no_work_emits_no_state_transition() {
+        let mut turn = AutonomousTurn::new(TestOutcome::Content, false).await;
+        turn.drive().await.unwrap();
+        assert_eq!(turn.turns.load(Ordering::Relaxed), 0);
+        assert!(!turn.busy.load(Ordering::Relaxed));
+        assert_eq!(turn.recording.flushes.load(Ordering::Relaxed), 1);
+        assert!(turn.recording.updates.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn autonomous_content_emits_running_then_idle() {
-        let integration = AcpIntegration::default();
-        let recording = RecordingSink::default();
-        let sink = ResponseReplacementSink::new(recording.clone());
-        let session_id = wire::SessionId::new("autonomous-content");
-        let activity = native_activity(session_id.clone(), sink.clone());
-        let loop_session_id = SessionId::new("autonomous-content-loop");
-        let handle = integration
-            .bind_session(AcpSessionBinding::new(
-                session_id.clone(),
-                loop_session_id.clone(),
-                sink.clone(),
-            ))
-            .unwrap();
-        let turns = Arc::new(AtomicU64::new(0));
-        let observer = ResponseReplacementObserver::new(
-            integration.clone(),
-            sink.clone(),
-            session_id.clone(),
-            activity.clone(),
-        );
-        let mut driver = Agent::builder()
-            .model(TestAdapter {
-                outcome: TestOutcome::Content,
-                turns: Arc::clone(&turns),
-                interrupt: None,
-            })
-            .observer(observer)
-            .build()
-            .unwrap()
-            .start(SessionConfig::new(loop_session_id).without_cache())
-            .await
-            .unwrap();
-        driver
-            .submit_input(vec![Item::notification("background event")])
-            .unwrap();
-        let busy = AtomicBool::new(false);
-
-        drive_autonomous(
-            TurnContext {
-                session_id: &session_id,
-                integration: &integration,
-                handle: &handle,
-                sink: &sink,
-                activity: &activity,
-            },
-            &busy,
-            &mut driver,
-            &mut SessionCursorTracker::default(),
-            None,
-            handle.cancellation_handle().checkpoint(),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(turns.load(Ordering::Relaxed), 1);
-        assert!(!busy.load(Ordering::Relaxed));
-        assert_eq!(recording.flushes.load(Ordering::Relaxed), 1);
-        let update_count = recording.updates.lock().unwrap().len();
+        let mut turn = AutonomousTurn::new(TestOutcome::Content, false).await;
+        turn.notify().await.unwrap();
+        assert_eq!(turn.turns.load(Ordering::Relaxed), 1);
+        assert!(!turn.busy.load(Ordering::Relaxed));
+        assert_eq!(turn.recording.flushes.load(Ordering::Relaxed), 1);
+        let update_count = turn.recording.updates.lock().unwrap().len();
         for _ in 0..2 {
-            drive_autonomous(
-                TurnContext {
-                    session_id: &session_id,
-                    integration: &integration,
-                    handle: &handle,
-                    sink: &sink,
-                    activity: &activity,
-                },
-                &busy,
-                &mut driver,
-                &mut SessionCursorTracker::default(),
-                None,
-                handle.cancellation_handle().checkpoint(),
-            )
-            .await
-            .unwrap();
+            turn.drive().await.unwrap();
         }
-        assert_eq!(turns.load(Ordering::Relaxed), 1);
-        assert_eq!(recording.updates.lock().unwrap().len(), update_count);
-        let updates = recording.updates.lock().unwrap();
+        assert_eq!(turn.turns.load(Ordering::Relaxed), 1);
+        assert_eq!(turn.recording.updates.lock().unwrap().len(), update_count);
+        let updates = turn.recording.updates.lock().unwrap();
         assert!(updates.iter().any(|update| {
             serde_json::to_string(&update.update)
                 .unwrap()
@@ -8313,68 +8270,13 @@ mod tests {
 
     #[tokio::test]
     async fn autonomous_provider_error_emits_running_error_idle() {
-        let integration = AcpIntegration::default();
-        let recording = RecordingSink::default();
-        let sink = ResponseReplacementSink::new(recording.clone());
-        let session_id = wire::SessionId::new("autonomous-provider-error");
-        let activity = native_activity(session_id.clone(), sink.clone());
-        let handle = integration
-            .bind_session(AcpSessionBinding::new(
-                session_id.clone(),
-                SessionId::new("autonomous_provider_error_emits_running_error_idle-loop"),
-                sink.clone(),
-            ))
-            .unwrap();
-        let turns = Arc::new(AtomicU64::new(0));
-        let observer = ResponseReplacementObserver::new(
-            integration.clone(),
-            sink.clone(),
-            session_id.clone(),
-            activity.clone(),
-        );
-        let mut driver = Agent::builder()
-            .model(TestAdapter {
-                outcome: TestOutcome::ProviderError,
-                turns: turns.clone(),
-                interrupt: None,
-            })
-            .observer(observer)
-            .build()
-            .unwrap()
-            .start(
-                SessionConfig::new(SessionId::new(
-                    "autonomous_provider_error_emits_running_error_idle-loop",
-                ))
-                .without_cache(),
-            )
-            .await
-            .unwrap();
-        driver
-            .submit_input(vec![Item::notification("background event")])
-            .unwrap();
-        let busy = AtomicBool::new(false);
-
-        let result = drive_autonomous(
-            TurnContext {
-                session_id: &session_id,
-                integration: &integration,
-                handle: &handle,
-                sink: &sink,
-                activity: &activity,
-            },
-            &busy,
-            &mut driver,
-            &mut SessionCursorTracker::default(),
-            None,
-            handle.cancellation_handle().checkpoint(),
-        )
-        .await;
-
+        let mut turn = AutonomousTurn::new(TestOutcome::ProviderError, false).await;
+        let result = turn.notify().await;
         assert!(matches!(result, Err(AcpRuntimeError::Loop(_))));
-        assert_eq!(turns.load(Ordering::Relaxed), 1);
-        assert!(!busy.load(Ordering::Relaxed));
-        assert_eq!(recording.flushes.load(Ordering::Relaxed), 1);
-        let updates = recording.updates.lock().unwrap();
+        assert_eq!(turn.turns.load(Ordering::Relaxed), 1);
+        assert!(!turn.busy.load(Ordering::Relaxed));
+        assert_eq!(turn.recording.flushes.load(Ordering::Relaxed), 1);
+        let updates = turn.recording.updates.lock().unwrap();
         assert_eq!(updates.len(), 3);
         assert_error_notice(&updates[1].update, "provider failed");
         assert_running_then_idle(&updates, error_stop_reason());
@@ -8382,130 +8284,26 @@ mod tests {
 
     #[tokio::test]
     async fn autonomous_cancellation_has_no_error_diagnostic_or_continuation() {
-        let integration = AcpIntegration::default();
-        let recording = RecordingSink::default();
-        let sink = ResponseReplacementSink::new(recording.clone());
-        let session_id = wire::SessionId::new("autonomous-cancel");
-        let activity = native_activity(session_id.clone(), sink.clone());
-        let handle = integration
-            .bind_session(AcpSessionBinding::new(
-                session_id.clone(),
-                SessionId::new(
-                    "autonomous_cancellation_has_no_error_diagnostic_or_continuation-loop",
-                ),
-                sink.clone(),
-            ))
-            .unwrap();
-        let turns = Arc::new(AtomicU64::new(0));
-        let observer = ResponseReplacementObserver::new(
-            integration.clone(),
-            sink.clone(),
-            session_id.clone(),
-            activity.clone(),
-        );
-        let mut driver = Agent::builder()
-            .model(TestAdapter {
-                outcome: TestOutcome::ProviderError,
-                turns: turns.clone(),
-                interrupt: Some(handle.clone()),
-            })
-            .observer(observer)
-            .build()
-            .unwrap()
-            .start(
-                SessionConfig::new(SessionId::new(
-                    "autonomous_cancellation_has_no_error_diagnostic_or_continuation-loop",
-                ))
-                .without_cache(),
-            )
-            .await
-            .unwrap();
-        driver
-            .submit_input(vec![Item::notification("background event")])
-            .unwrap();
-        let busy = AtomicBool::new(false);
-
-        drive_autonomous(
-            TurnContext {
-                session_id: &session_id,
-                integration: &integration,
-                handle: &handle,
-                sink: &sink,
-                activity: &activity,
-            },
-            &busy,
-            &mut driver,
-            &mut SessionCursorTracker::default(),
-            None,
-            handle.cancellation_handle().checkpoint(),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(turns.load(Ordering::Relaxed), 1);
-        assert!(!busy.load(Ordering::Relaxed));
-        assert_eq!(recording.flushes.load(Ordering::Relaxed), 1);
+        let mut turn = AutonomousTurn::new(TestOutcome::ProviderError, true).await;
+        turn.notify().await.unwrap();
+        assert_eq!(turn.turns.load(Ordering::Relaxed), 1);
+        assert!(!turn.busy.load(Ordering::Relaxed));
+        assert_eq!(turn.recording.flushes.load(Ordering::Relaxed), 1);
         assert_running_then_idle(
-            &recording.updates.lock().unwrap(),
+            &turn.recording.updates.lock().unwrap(),
             wire::StopReason::Cancelled,
         );
     }
 
     #[tokio::test]
     async fn flush_failure_after_content_reports_error_before_idle_once() {
-        let integration = AcpIntegration::default();
-        let recording = RecordingSink::default();
-        recording.fail_flush.store(true, Ordering::Relaxed);
-        let sink = ResponseReplacementSink::new(recording.clone());
-        let session_id = wire::SessionId::new("failed-flush");
-        let activity = native_activity(session_id.clone(), sink.clone());
-        let handle = integration
-            .bind_session(AcpSessionBinding::new(
-                session_id.clone(),
-                SessionId::new("failed-flush-loop"),
-                sink.clone(),
-            ))
-            .unwrap();
-        let observer = ResponseReplacementObserver::new(
-            integration.clone(),
-            sink.clone(),
-            session_id.clone(),
-            activity.clone(),
-        );
-        let mut driver = Agent::builder()
-            .model(TestAdapter {
-                outcome: TestOutcome::Content,
-                turns: Arc::new(AtomicU64::new(0)),
-                interrupt: None,
-            })
-            .observer(observer)
-            .build()
-            .unwrap()
-            .start(SessionConfig::new(SessionId::new("failed-flush-loop")).without_cache())
-            .await
-            .unwrap();
-        driver
-            .submit_input(vec![Item::notification("work")])
-            .unwrap();
-        let result = drive_autonomous(
-            TurnContext {
-                session_id: &session_id,
-                integration: &integration,
-                handle: &handle,
-                sink: &sink,
-                activity: &activity,
-            },
-            &AtomicBool::new(false),
-            &mut driver,
-            &mut SessionCursorTracker::default(),
-            None,
-            handle.cancellation_handle().checkpoint(),
-        )
-        .await;
+        let mut turn = AutonomousTurn::new(TestOutcome::Content, false).await;
+        turn.recording.fail_flush.store(true, Ordering::Relaxed);
+        let result = turn.notify().await;
         assert!(matches!(result, Err(AcpRuntimeError::ClientClosed)));
-        activity.settle(None, None).unwrap();
-        assert_eq!(recording.flushes.load(Ordering::Relaxed), 1);
-        let updates = recording.updates.lock().unwrap();
+        turn.activity.settle(None, None).unwrap();
+        assert_eq!(turn.recording.flushes.load(Ordering::Relaxed), 1);
+        let updates = turn.recording.updates.lock().unwrap();
         assert_running_then_idle(&updates, error_stop_reason());
         assert_error_notice(
             &updates[updates.len() - 2].update,
@@ -8515,68 +8313,13 @@ mod tests {
 
     #[tokio::test]
     async fn autonomous_finish_error_emits_running_error_idle() {
-        let integration = AcpIntegration::default();
-        let recording = RecordingSink::default();
-        let sink = ResponseReplacementSink::new(recording.clone());
-        let session_id = wire::SessionId::new("autonomous-error");
-        let activity = native_activity(session_id.clone(), sink.clone());
-        let handle = integration
-            .bind_session(AcpSessionBinding::new(
-                session_id.clone(),
-                SessionId::new("autonomous_finish_error_emits_running_error_idle-loop"),
-                sink.clone(),
-            ))
-            .unwrap();
-        let turns = Arc::new(AtomicU64::new(0));
-        let observer = ResponseReplacementObserver::new(
-            integration.clone(),
-            sink.clone(),
-            session_id.clone(),
-            activity.clone(),
-        );
-        let mut driver = Agent::builder()
-            .model(TestAdapter {
-                outcome: TestOutcome::FinishError,
-                turns: turns.clone(),
-                interrupt: None,
-            })
-            .observer(observer)
-            .build()
-            .unwrap()
-            .start(
-                SessionConfig::new(SessionId::new(
-                    "autonomous_finish_error_emits_running_error_idle-loop",
-                ))
-                .without_cache(),
-            )
-            .await
-            .unwrap();
-        driver
-            .submit_input(vec![Item::notification("background event")])
-            .unwrap();
-        let busy = AtomicBool::new(false);
-
-        let result = drive_autonomous(
-            TurnContext {
-                session_id: &session_id,
-                integration: &integration,
-                handle: &handle,
-                sink: &sink,
-                activity: &activity,
-            },
-            &busy,
-            &mut driver,
-            &mut SessionCursorTracker::default(),
-            None,
-            handle.cancellation_handle().checkpoint(),
-        )
-        .await;
-
+        let mut turn = AutonomousTurn::new(TestOutcome::FinishError, false).await;
+        let result = turn.notify().await;
         assert!(matches!(result, Err(AcpRuntimeError::Loop(_))));
-        assert_eq!(turns.load(Ordering::Relaxed), 1);
-        assert!(!busy.load(Ordering::Relaxed));
-        assert_eq!(recording.flushes.load(Ordering::Relaxed), 1);
-        let updates = recording.updates.lock().unwrap();
+        assert_eq!(turn.turns.load(Ordering::Relaxed), 1);
+        assert!(!turn.busy.load(Ordering::Relaxed));
+        assert_eq!(turn.recording.flushes.load(Ordering::Relaxed), 1);
+        let updates = turn.recording.updates.lock().unwrap();
         assert_eq!(updates.len(), 3);
         assert_error_notice(&updates[1].update, "loop error: model turn failed");
         assert_running_then_idle(&updates, error_stop_reason());

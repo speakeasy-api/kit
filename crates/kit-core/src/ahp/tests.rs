@@ -2690,6 +2690,7 @@ impl ModelSession for MetadataModel {
         if request.session_id.to_string() == "failure" {
             return Err(LoopError::ProviderFailure(Box::new(
                 agentkit_loop::ProviderFailure {
+                    recovery_complete: true,
                     route: agentkit_loop::ProviderRoute::OpenAiResponses,
                     reason: agentkit_loop::ProviderFailureReason::RetryExhausted,
                     last_attempt_reason: Some(agentkit_loop::ProviderFailureReason::HttpStatus),
