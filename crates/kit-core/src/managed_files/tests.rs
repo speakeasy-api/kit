@@ -10,6 +10,14 @@ use serde_json::json;
 use std::fs as disk;
 use tempfile::TempDir;
 
+impl FileStore {
+    pub(crate) fn for_checkpoint_test(root: &Path) -> Self {
+        Self {
+            base: root.join("store"),
+        }
+    }
+}
+
 struct Fixture {
     dir: TempDir,
     store: FileStore,
@@ -17,9 +25,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store = FileStore {
-            base: dir.path().canonicalize().unwrap().join("store"),
-        };
+        let store = FileStore::for_checkpoint_test(&dir.path().canonicalize().unwrap());
         Self { dir, store }
     }
     fn source(&self, name: &str, format: ImageFormat, width: u32, height: u32) -> PathBuf {
@@ -713,4 +719,68 @@ fn collect_selected_files_enforces_escaped_pointer_budget_on_scalars() {
     }
     let error = collect_selected_files(&over, None).unwrap_err();
     assert!(error.contains("traversal budget"), "{error}");
+}
+
+#[test]
+fn checkpoint_exports_are_deferred_reused_and_repaired() {
+    let f = Fixture::new();
+    let bytes = disk::read(f.source("source.jpg", ImageFormat::Jpeg, 3, 2)).unwrap();
+    let prepare = || f.store.prepare_checkpoint_image("session", &bytes).unwrap();
+    let image = prepare();
+    let path = image.path.clone();
+    assert!(!f.store.base.exists());
+    image.persist().unwrap();
+    assert_eq!(disk::read(&path).unwrap(), bytes);
+    let file = disk::File::options().write(true).open(&path).unwrap();
+    file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    drop(file);
+    let modified = || disk::metadata(&path).unwrap().modified().unwrap();
+    let previous = modified();
+    prepare().persist().unwrap();
+    assert_eq!(modified(), previous);
+    disk::write(&path, vec![0; bytes.len()]).unwrap();
+    prepare().persist().unwrap();
+    assert_eq!(disk::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn checkpoint_converts_webp_large_files_and_long_screenshots_for_read_file() {
+    let f = Fixture::new();
+    for (format, width, pad) in [
+        (ImageFormat::WebP, 3, false),
+        (ImageFormat::Png, MAX_DIMENSION + 1, false),
+        (ImageFormat::Jpeg, 3, true),
+    ] {
+        let mut output = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(width, 2)
+            .write_to(&mut output, format)
+            .unwrap();
+        let mut bytes = output.into_inner();
+        if pad {
+            bytes.resize(MAX_CHECKPOINT_SOURCE_BYTES, 0);
+        }
+        let image = f.store.prepare_checkpoint_image("session", &bytes).unwrap();
+        let path = image.path.clone();
+        image.persist().unwrap();
+        let imported = f.store.import("session", &path, None).unwrap();
+        assert_eq!(imported.mime_type, "image/png");
+        assert_eq!(imported.image.unwrap().width, width.min(MAX_DIMENSION));
+    }
+}
+
+#[test]
+fn checkpoint_rejects_invalid_or_unbounded_inputs_without_writes() {
+    let f = Fixture::new();
+    let mut oversized = disk::read(f.source("source.png", ImageFormat::Png, 3, 2)).unwrap();
+    oversized.resize(MAX_CHECKPOINT_SOURCE_BYTES + 1, 0);
+    for bytes in [
+        b"".as_slice(),
+        b"not an image",
+        b"RIFF\x0c\0\0\0WEBPEXIF\xff\xff\xff\xff",
+        &oversized,
+    ] {
+        assert!(f.store.prepare_checkpoint_image("session", bytes).is_err());
+    }
+    assert!(!f.store.base.exists());
 }

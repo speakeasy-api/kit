@@ -5850,6 +5850,7 @@ mod tests {
                 "owner",
                 None,
                 Default::default(),
+                None,
             );
             assert!(
                 compactor

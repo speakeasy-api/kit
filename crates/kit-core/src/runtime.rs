@@ -1344,7 +1344,7 @@ impl Runtime {
         } else {
             format!("compaction-{owner_session}")
         };
-        let compactor = crate::compaction::automatic_with_policy(
+        let compactor = crate::compaction::automatic_in(
             crate::protocols::acp::usage::Adapter {
                 inner: adapter.compaction_adapter(),
                 accounting: activity
@@ -1356,7 +1356,10 @@ impl Runtime {
             compactor_session,
             owner_session.clone(),
             self.hooks.clone(),
-            self.compaction,
+            (
+                self.compaction,
+                crate::managed_files::FileStore::new(&self.root),
+            ),
         )?
         .with_discovery(
             adapter.clone(),
@@ -1380,6 +1383,7 @@ impl Runtime {
                     owner_session.clone(),
                     None,
                     policy,
+                    None,
                 );
                 Ok((strategy, revision))
             },

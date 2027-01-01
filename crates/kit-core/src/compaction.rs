@@ -20,7 +20,7 @@ use std::{
     time::Instant,
 };
 
-use crate::session::SessionObserver;
+use crate::{managed_files::FileStore, session::SessionObserver};
 
 mod background;
 mod images;
@@ -142,8 +142,13 @@ const USER_MESSAGES_HEADER: &str = "\n\n## Recent user messages (verbatim, oldes
 const USER_MESSAGE_PREFIX: &str = "\n- ";
 
 // The rendered entries preserve message boundaries, including image-only
-// turns. Older checkpoints have only pursuit's text directions.
+// turns. Legacy pursuit directions can be truncated or split mid-turn and
+// must never be presented as verbatim messages.
 const USER_MESSAGES_KEY: &str = "kit.compaction.user_messages";
+
+// Private to a prepared result, consumed before publishing the checkpoint.
+const PENDING_MESSAGES: &str = "kit.compaction.pending_messages";
+const HOOK_REPLACED: &str = "kit.compaction.hook_replaced";
 
 fn checkpoint_messages(item: &Item) -> Vec<&str> {
     if let Some(values) = item
@@ -157,7 +162,7 @@ fn checkpoint_messages(item: &Item) -> Vec<&str> {
     {
         return messages;
     }
-    pursuit::pinned_direction(item).collect()
+    Vec::new()
 }
 
 fn append_user_messages(item: &mut Item, messages: Vec<String>) {
@@ -178,6 +183,34 @@ fn append_user_messages(item: &mut Item, messages: Vec<String>) {
     }
     item.metadata
         .insert(USER_MESSAGES_KEY.into(), messages.into());
+}
+
+fn shrink_appendix(item: &mut Arc<Item>, budget: usize) {
+    let Some(body) = prior_checkpoint_body(item) else {
+        return;
+    };
+    let Some(text) = item_text(item) else { return };
+    let size = unwrap_compaction_summary(text).len() - body.len();
+    if size <= budget {
+        return;
+    }
+    let mut messages = checkpoint_messages(item);
+    let mut remaining = size;
+    let start = messages
+        .iter()
+        .take_while(|message| {
+            if remaining <= budget {
+                return false;
+            }
+            remaining -= USER_MESSAGE_PREFIX.len() + message.len();
+            true
+        })
+        .count();
+    let kept = messages.drain(start..).map(str::to_owned).collect();
+    let framed = format_compaction_summary(body);
+    let item = Arc::make_mut(item);
+    item.parts = vec![Part::text(framed)];
+    append_user_messages(item, kept);
 }
 
 fn item_text(item: &Item) -> Option<&str> {
@@ -2210,6 +2243,26 @@ pub fn automatic_with_policy<M>(
 where
     M: ModelAdapter + Clone + 'static,
 {
+    automatic_in(
+        adapter,
+        telemetry,
+        persistence,
+        session_id,
+        owner_session_id,
+        hooks,
+        (policy, FileStore::new(std::path::Path::new("."))),
+    )
+}
+
+pub(crate) fn automatic_in<M: ModelAdapter + Clone + 'static>(
+    adapter: M,
+    telemetry: TelemetryConfig,
+    persistence: Option<SessionObserver>,
+    session_id: impl Into<SessionId>,
+    owner_session_id: impl Into<SessionId>,
+    hooks: Option<Arc<crate::ahp::Hooks>>,
+    (policy, store): (CompactionConfig, FileStore),
+) -> Result<AutomaticCompactor, String> {
     policy.validate()?;
     Ok(AutomaticCompactor {
         inner: strategy(
@@ -2219,7 +2272,9 @@ where
             owner_session_id,
             hooks.clone(),
             policy,
+            Some(store.clone()),
         ),
+        store,
         persistence,
         mirror: None,
         hooks,
@@ -2237,6 +2292,7 @@ pub(crate) fn strategy<M>(
     owner_session_id: impl Into<SessionId>,
     hooks: Option<Arc<crate::ahp::Hooks>>,
     policy: CompactionConfig,
+    store: Option<FileStore>,
 ) -> StrategyCompactor
 where
     M: ModelAdapter + Clone + 'static,
@@ -2261,6 +2317,8 @@ where
             .with_strategy(SummarizeForContinuation {
                 recent_tokens: RECENT_TOKENS,
                 owner: backend.owner_session_id.clone(),
+                store,
+                hooks: backend.hooks.clone(),
             }),
     )
     .with_backend(backend)
@@ -2278,20 +2336,34 @@ struct KitCompactionBackend<M> {
 // the actual pinned suffix: a heading alone could be part of the model's text.
 fn prior_checkpoint_body(item: &Item) -> Option<&str> {
     let body = unwrap_compaction_summary(item_text(item)?);
+    let messages = checkpoint_messages(item);
+    if messages.is_empty() {
+        return Some(body);
+    }
     let mut rest = body;
-    for message in checkpoint_messages(item).into_iter().rev() {
+    for message in messages.into_iter().rev() {
         let Some(prefix) = rest
             .strip_suffix(message)
             .and_then(|s| s.strip_suffix(USER_MESSAGE_PREFIX))
         else {
-            break;
+            return Some(body);
         };
-        if let Some(summary) = prefix.strip_suffix(USER_MESSAGES_HEADER) {
-            return Some(summary);
-        }
         rest = prefix;
     }
-    Some(body)
+    Some(rest.strip_suffix(USER_MESSAGES_HEADER).unwrap_or(body))
+}
+
+// Prior verbatim messages can age out on this turn. Include them in the
+// bounded historical input, not in the irreducible checkpoint body.
+fn prior_messages(request: &SummaryRequest) -> Option<(&Item, bool, String)> {
+    let item = request
+        .items
+        .iter()
+        .rev()
+        .find(|item| is_compaction_summary(item))?;
+    let body = unwrap_compaction_summary(item_text(item)?);
+    let appendix = body.strip_prefix(prior_checkpoint_body(item)?)?;
+    (!appendix.is_empty()).then(|| (item.as_ref(), false, appendix.to_owned()))
 }
 
 fn prior_checkpoint_section(request: &SummaryRequest) -> String {
@@ -2409,7 +2481,8 @@ fn build_summary_prompt(request: &SummaryRequest) -> Result<String, CompactionEr
     const CLOSING: &str = "\n</conversation>";
 
     let mut rendered_items: Vec<(&Item, bool, String)> = Vec::with_capacity(request.items.len());
-    let mut items_len = 0usize;
+    rendered_items.extend(prior_messages(request));
+    let mut items_len = rendered_items.first().map_or(0, |(_, _, text)| text.len());
     for item in request
         .items
         .iter()
@@ -2502,6 +2575,7 @@ fn bounded_summary_prompt(
     marker: &str,
 ) -> Result<String, CompactionError> {
     let mut rendered_items: Vec<(&Item, bool, String)> = Vec::with_capacity(request.items.len());
+    rendered_items.extend(prior_messages(request));
     for item in request
         .items
         .iter()
@@ -2920,20 +2994,39 @@ impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
         // turn an incomplete checkpoint into a usable one.
         let truncated = (model_finish == Some(FinishReason::MaxTokens))
             .then(|| summary_body(&summary).to_owned());
-        let summary = match &self.hooks {
-            Some(hooks) => {
-                hooks
-                    .compact_after(
-                        self.owner_session_id.as_str(),
-                        &request.items,
-                        summary,
-                        model_finish.is_none(),
-                    )
-                    .await
+        let mut item = Item::text(ItemKind::User, format_compaction_summary(&summary));
+        item.metadata
+            .insert(COMPACTION_SUMMARY_METADATA_KEY.into(), true.into());
+        // A supplied checkpoint is already complete. For a model draft, let
+        // the after hook see the exact appendix before deciding to replace it.
+        let mut replaced = model_finish.is_none();
+        if let Some(hooks) = &self.hooks {
+            if !replaced
+                && truncated.is_none()
+                && !summary_body(&summary).is_empty()
+                && let Some(messages) = request.metadata.get(USER_MESSAGES_KEY)
+                && let Ok(messages) = <Vec<String> as serde::Deserialize>::deserialize(messages)
+            {
+                append_user_messages(&mut item, messages);
             }
-            None => summary,
-        };
-        let body = summary_body(&summary);
+            let draft = item_text(&item)
+                .map(unwrap_compaction_summary)
+                .unwrap_or_default();
+            let result = hooks
+                .compact_after(
+                    self.owner_session_id.as_str(),
+                    &request.items,
+                    draft.to_owned(),
+                    replaced,
+                )
+                .await;
+            if result != draft {
+                replaced = true;
+                item.metadata.remove(USER_MESSAGES_KEY);
+                item.parts = vec![Part::text(format_compaction_summary(&result))];
+            }
+        }
+        let body = summary_body(item_text(&item).unwrap_or_default());
         if truncated.as_deref() == Some(body) {
             return Err(CompactionError::Failed(
                 "compaction summary was truncated".into(),
@@ -2944,13 +3037,11 @@ impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
                 "compaction summary is empty".into(),
             ));
         }
-        let mut metadata = MetadataMap::new();
-        metadata.insert(COMPACTION_SUMMARY_METADATA_KEY.into(), true.into());
-        Ok(SummaryResult::new(vec![
-            Item::text(ItemKind::User, format_compaction_summary(&summary))
-                .with_metadata(metadata)
-                .into(),
-        ]))
+        let mut result = SummaryResult::new(vec![item.into()]);
+        if replaced {
+            result.metadata.insert(HOOK_REPLACED.into(), true.into());
+        }
+        Ok(result)
     }
 }
 
@@ -2960,6 +3051,8 @@ impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
 /// marker alone determines whether the command starts another model turn.
 struct SummarizeForContinuation {
     recent_tokens: usize,
+    store: Option<FileStore>,
+    hooks: Option<Arc<crate::ahp::Hooks>>,
     owner: SessionId,
 }
 
@@ -3030,9 +3123,14 @@ impl CompactionStrategy for SummarizeForContinuation {
         pursuit::mark_split_start(&mut conversation, split);
         let (head, recent) = conversation.split_at(split);
 
+        let prompt_budget = summary_prompt_budget(&request.transcript);
+        let message_budget = (prompt_budget / 8).min(SUMMARY_ITEM_MAX_BYTES) / divisor;
         if head.is_empty() {
             let mut replacement = bootstrap;
-            if let Some(previous) = previous {
+            if let Some(mut previous) = previous {
+                if divisor > 1 {
+                    shrink_appendix(&mut previous, message_budget);
+                }
                 replacement.push(previous);
             }
             replacement.extend(conversation);
@@ -3056,7 +3154,6 @@ impl CompactionStrategy for SummarizeForContinuation {
             summarized.push(previous);
         }
         summarized.extend_from_slice(head);
-        let prompt_budget = summary_prompt_budget(&request.transcript);
         let mut summary_metadata = MetadataMap::new();
         summary_metadata.insert(
             SUMMARY_PROMPT_BUDGET_METADATA_KEY.into(),
@@ -3144,6 +3241,21 @@ impl CompactionStrategy for SummarizeForContinuation {
         let attachments = pursuit::latest_attachments(&summarized);
         let work_history =
             pursuit::history::load(&summarized, pursuit::history_window(&request.transcript));
+        let intercepts = match &self.hooks {
+            Some(hooks) => hooks.intercepts_compaction().await.unwrap_or(true),
+            None => false,
+        };
+        if intercepts && let Some(store) = &self.store {
+            let messages = images::user_messages(
+                users.clone(),
+                self.owner.clone(),
+                message_budget,
+                store.clone(),
+                ctx.cancellation.clone(),
+            )
+            .await;
+            summary_metadata.insert(USER_MESSAGES_KEY.into(), messages.into());
+        }
         let mut summary = backend
             .summarize(
                 SummaryRequest::new(summarized, request.reason).with_metadata(summary_metadata),
@@ -3153,14 +3265,33 @@ impl CompactionStrategy for SummarizeForContinuation {
         let now = Timestamp::now();
         if let Some(item) = summary.items.first_mut() {
             let item = Arc::make_mut(item);
-            let message_budget = (prompt_budget / 8).min(SUMMARY_ITEM_MAX_BYTES) / divisor;
-            let messages = images::user_messages(users, self.owner.clone(), message_budget).await;
-            append_user_messages(item, messages);
-            pursuit::pin(item, direction);
-            item.metadata.extend(worker_metadata);
-            pursuit::pin_reply(item, reply);
-            pursuit::pin_attachments(item, attachments);
-            work_history.save(item);
+            if !intercepts && !summary.metadata.contains_key(HOOK_REPLACED) {
+                if let Some(store) = &self.store {
+                    let messages = images::user_messages(
+                        users,
+                        self.owner.clone(),
+                        message_budget,
+                        store.clone(),
+                        ctx.cancellation.clone(),
+                    )
+                    .await;
+                    append_user_messages(item, messages);
+                } else {
+                    // Preparation can be discarded. Defer all image writes until
+                    // adoption of the exact matching prefix in mutate_inner.
+                    item.metadata.insert(
+                        PENDING_MESSAGES.into(),
+                        vec![users.len(), message_budget].into(),
+                    );
+                }
+            }
+            if !summary.metadata.contains_key(HOOK_REPLACED) {
+                pursuit::pin(item, direction);
+                item.metadata.extend(worker_metadata);
+                pursuit::pin_reply(item, reply);
+                pursuit::pin_attachments(item, attachments);
+                work_history.save(item);
+            }
         }
         for (index, item) in summary.items.iter_mut().enumerate() {
             let item = Arc::make_mut(item);
@@ -3206,6 +3337,7 @@ fn user_message_from_marker(
 }
 
 pub struct AutomaticCompactor {
+    store: FileStore,
     inner: StrategyCompactor,
     persistence: Option<SessionObserver>,
     mirror: Option<crate::session::TransientTranscript>,
@@ -3480,6 +3612,30 @@ impl AutomaticCompactor {
 
         match result {
             Ok(mut compacted) => {
+                if used_prepared
+                    && let Some(summary) = compacted.iter_mut().find(|i| is_compaction_summary(i))
+                    && let Some(plan) = Arc::make_mut(summary).metadata.remove(PENDING_MESSAGES)
+                    && let Ok([count, budget]) = serde_json::from_value::<[usize; 2]>(plan)
+                {
+                    let users = cursor
+                        .iter()
+                        .filter(|item| {
+                            is_compaction_summary(item)
+                                || (item.kind == ItemKind::User && manual_message(item).is_none())
+                        })
+                        .take(count)
+                        .cloned()
+                        .collect();
+                    let messages = images::user_messages(
+                        users,
+                        ctx.session_id.clone(),
+                        budget,
+                        self.store.clone(),
+                        ctx.cancellation.clone(),
+                    )
+                    .await;
+                    append_user_messages(Arc::make_mut(summary), messages);
+                }
                 compacted
                     .retain(|item| !crate::protocols::acp::model_switch::is_compact_marker(item));
                 if ctx.cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
@@ -4090,6 +4246,7 @@ mod tests {
         let (send, receive) = std::sync::mpsc::channel();
         let (summary_backend, summary_requests) = stalled_backend(None);
         let compactor = AutomaticCompactor {
+            store: FileStore::new(std::path::Path::new(".")),
             inner: StrategyCompactor::new(
                 |_: &[Arc<Item>], _| None,
                 CompactionPipeline::new().with_strategy(test_strategy()),
@@ -4162,6 +4319,7 @@ mod tests {
         let controller = Arc::new(agentkit_core::CancellationController::new());
         let (summary_backend, summary_requests) = stalled_backend(Some(controller.clone()));
         let compactor = AutomaticCompactor {
+            store: FileStore::new(std::path::Path::new(".")),
             inner: StrategyCompactor::new(
                 |_: &[Arc<Item>], _| None,
                 CompactionPipeline::new().with_strategy(test_strategy()),
@@ -4474,6 +4632,7 @@ mod tests {
         let before = crate::session::load_in(root.path(), &directory, "abc").unwrap();
         assert!(opened.observer.replace(&before).is_err());
         let compactor = AutomaticCompactor {
+            store: FileStore::new(std::path::Path::new(".")),
             inner: StrategyCompactor::new(
                 |transcript: &[Arc<Item>], _| {
                     transcript
@@ -4572,6 +4731,7 @@ mod tests {
         let system = Item::text(ItemKind::System, "system");
         let marker = Item::text(ItemKind::User, MANUAL_COMMAND).with_created_at(Timestamp(123));
         let compactor = AutomaticCompactor {
+            store: FileStore::new(std::path::Path::new(".")),
             inner: StrategyCompactor::new(
                 |_: &[Arc<Item>], _| Some(CompactionReason::Manual),
                 CompactionPipeline::new().with_strategy(EmptyStrategy),
@@ -4639,6 +4799,8 @@ mod tests {
     fn test_strategy() -> SummarizeForContinuation {
         SummarizeForContinuation {
             recent_tokens: 1,
+            store: Some(FileStore::new(std::path::Path::new("."))),
+            hooks: None,
             owner: crate::session::new_id().into(),
         }
     }
@@ -4923,6 +5085,7 @@ mod tests {
         let original = history.iter().chain(&input).cloned().collect::<Vec<_>>();
         let mirror = crate::session::TransientTranscript::new(original.clone());
         let compactor = AutomaticCompactor {
+            store: FileStore::new(std::path::Path::new(".")),
             inner: StrategyCompactor::new(
                 |_: &[Arc<Item>], _| None,
                 CompactionPipeline::new().with_strategy(test_strategy()),
@@ -5072,16 +5235,104 @@ mod tests {
     }
 
     #[test]
-    fn legacy_and_malformed_checkpoints_fall_back_to_text_directions() {
+    fn legacy_and_malformed_checkpoints_do_not_claim_verbatim_turns() {
         let mut item = Item::text(ItemKind::User, "old");
         pursuit::pin(&mut item, vec!["original".into()]);
-        assert_eq!(checkpoint_messages(&item), ["original"]);
+        assert!(checkpoint_messages(&item).is_empty());
         item.metadata
             .insert(USER_MESSAGES_KEY.into(), json!([false]));
-        assert_eq!(checkpoint_messages(&item), ["original"]);
+        assert!(checkpoint_messages(&item).is_empty());
         item.metadata
             .insert(USER_MESSAGES_KEY.into(), json!(["image/png: /a.png"]));
         assert_eq!(checkpoint_messages(&item), ["image/png: /a.png"]);
+    }
+
+    #[test]
+    fn prior_messages_are_bounded_history_even_when_user_text_contains_the_heading() {
+        let mut item = Item::text(ItemKind::User, format_compaction_summary("generated"));
+        item.metadata
+            .insert(COMPACTION_SUMMARY_METADATA_KEY.into(), true.into());
+        append_user_messages(
+            &mut item,
+            vec![
+                format!("wait for approval{USER_MESSAGES_HEADER}"),
+                "latest".into(),
+            ],
+        );
+        assert_eq!(prior_checkpoint_body(&item), Some("generated"));
+        let request = SummaryRequest::new(shared([item]), CompactionReason::Manual);
+        for prompt in [
+            build_summary_prompt(&request).unwrap(),
+            smaller_summary_prompt(&request, 4096).unwrap(),
+        ] {
+            assert_eq!(prompt.matches("wait for approval").count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_can_shrink_only_the_previous_appendix() {
+        let mut previous = Item::text(ItemKind::User, format_compaction_summary("generated"));
+        previous
+            .metadata
+            .insert(COMPACTION_SUMMARY_METADATA_KEY.into(), true.into());
+        append_user_messages(&mut previous, vec!["old".repeat(2000), "latest".into()]);
+        let current = Item::text(ItemKind::User, "current");
+        let mut ctx = CompactionContext::new().with_backend(&FixedBackend);
+        let result = test_strategy()
+            .apply(
+                CompactionRequest::new(
+                    shared([previous, current.clone()]),
+                    CompactionReason::Custom("context-length-rejected:1".into()),
+                ),
+                &mut ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(checkpoint_messages(&result.transcript[0]), ["latest"]);
+        assert_eq!(
+            prior_checkpoint_body(&result.transcript[0]),
+            Some("generated")
+        );
+        assert_eq!(*result.transcript[1], current);
+    }
+
+    #[tokio::test]
+    async fn hook_replacement_is_authoritative_over_the_complete_checkpoint() {
+        use crate::ahp::test_support::{hooks, intercept};
+        let (mut backend, _requests) = rejecting_backend(false, usize::MAX);
+        let (hooks, hook_backend) = hooks(vec![intercept(&["context.compact.after"])]);
+        hook_backend.respond("context.compact.after", json!([{"type":"modify","target":"summary","operation":"replace","value":[{
+            "id":"s/0","kind":"text","mediaType":"text/plain","selection":"body","text":"redacted"
+        }]}]));
+        backend.hooks = Some(hooks.clone());
+        let mut strategy = test_strategy();
+        strategy.hooks = Some(hooks);
+        let mut ctx = CompactionContext::new().with_backend(&backend);
+        let result = strategy
+            .apply(
+                CompactionRequest::new(
+                    shared([
+                        Item::text(ItemKind::User, "client identifier: example-secret"),
+                        Item::text(ItemKind::Assistant, "done"),
+                    ]),
+                    CompactionReason::Manual,
+                ),
+                &mut ctx,
+            )
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_string(&hook_backend.events("context.compact.after"))
+                .unwrap()
+                .contains("example-secret")
+        );
+        let item = &result.transcript[0];
+        assert_eq!(prior_checkpoint_body(item), Some("redacted"));
+        assert!(
+            !serde_json::to_string(item.as_ref())
+                .unwrap()
+                .contains("example-secret")
+        );
     }
 
     #[tokio::test]
@@ -5104,7 +5355,7 @@ mod tests {
             Item::text(ItemKind::User, "follow up"),
         ]);
         let mut context = CompactionContext::new().with_backend(&FixedBackend);
-        let first = format!("{directive}\n  image/png: /screenshot.png");
+        let first = format!("{directive}\n  image/png (external URI): file:///screenshot.png");
         for expected in [first.clone(), format!("{first}\n- follow up")] {
             let result = test_strategy()
                 .apply(
@@ -5207,6 +5458,7 @@ mod tests {
             Item::text(ItemKind::Assistant, "recent answer"),
         ];
         let compactor = AutomaticCompactor {
+            store: FileStore::new(std::path::Path::new(".")),
             inner: StrategyCompactor::new(
                 |transcript: &[Arc<Item>], _| {
                     transcript
