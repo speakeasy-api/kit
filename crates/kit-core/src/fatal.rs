@@ -402,6 +402,17 @@ fn classify(
             }
         }
         LoopError::Tool(_) => Some(("tool", "tool_error", "tool execution failed".into(), None)),
+        // AutomaticCompactor passes CompactionError::Failed's Display text to the loop.
+        LoopError::Mutator(message)
+            if message == "compaction failed: compaction recovery deadline exceeded" =>
+        {
+            Some((
+                "runtime",
+                "compaction_deadline",
+                "compaction exceeded its time budget".into(),
+                None,
+            ))
+        }
         LoopError::Mutator(_) => Some((
             "runtime",
             "mutator_error",
@@ -1401,6 +1412,36 @@ mod tests {
         assert_eq!(code, "context_recovery_deadline");
         assert_eq!(message, "context recovery exceeded its request budget");
         assert!(diagnostics.is_none());
+    }
+
+    #[test]
+    fn compaction_deadline_has_a_payload_free_classification() {
+        let failure = agentkit_compaction::CompactionError::Failed(
+            "compaction recovery deadline exceeded".into(),
+        );
+        let (kind, code, message, diagnostics) =
+            classify(&LoopError::Mutator(failure.to_string())).unwrap();
+        assert_eq!(kind, "runtime");
+        assert_eq!(code, "compaction_deadline");
+        assert_eq!(message, "compaction exceeded its time budget");
+        assert!(diagnostics.is_none());
+    }
+
+    #[test]
+    fn other_mutator_failures_remain_sanitized() {
+        for source in [
+            "compaction failed: compaction recovery deadline exceeded: private payload",
+            "private payload: compaction failed: compaction recovery deadline exceeded",
+            "compaction failed: private payload",
+            "compaction recovery deadline exceeded",
+        ] {
+            let (kind, code, message, diagnostics) =
+                classify(&LoopError::Mutator(source.into())).unwrap();
+            assert_eq!(kind, "runtime");
+            assert_eq!(code, "mutator_error");
+            assert_eq!(message, "loop mutator failed");
+            assert!(diagnostics.is_none());
+        }
     }
 
     #[test]
