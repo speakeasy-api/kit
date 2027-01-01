@@ -159,6 +159,22 @@ impl Assignment {
         }
     }
 
+    pub(crate) fn can_probe_detached(&self, error: &LoopError) -> bool {
+        use agentkit_loop::{ProviderFailureReason as Reason, inference::StopReason};
+
+        self.active
+            && match error {
+                LoopError::ProviderFailure(failure) => {
+                    failure.reason == Reason::Protocol
+                        || (failure.reason == Reason::Stopped(StopReason::OutputIrrevocable)
+                            && failure.last_attempt_reason == Some(Reason::Protocol))
+                }
+                // The completions adapter still flattens its protocol errors.
+                LoopError::Provider(message) => message.starts_with("protocol error:"),
+                _ => false,
+            }
+    }
+
     fn record(&mut self, turn: &TurnResult) {
         // The worker's first line is its outcome. The remaining answer goes
         // to the user, not the next selector. Either may span truncations.

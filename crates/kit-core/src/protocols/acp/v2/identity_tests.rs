@@ -208,16 +208,21 @@ async fn cold_restore_preserves_live_user_agent_and_separate_thought_ids() {
                 wire::SessionUpdate::ToolCallUpdate(_) => {
                     panic!("discarded attempt published a tool")
                 }
-                wire::SessionUpdate::AgentMessage(_) | wire::SessionUpdate::AgentThought(_) => {
-                    panic!("streamed content was overwritten")
+                wire::SessionUpdate::AgentMessage(m) => {
+                    assert!(m.content.value().is_some_and(Vec::is_empty));
+                    assert!(live_content.remove(&m.message_id).is_some());
+                    continue;
                 }
-                wire::SessionUpdate::Notice(n)
-                    if n.title == "Response interrupted; replacement follows" =>
-                {
-                    // Only the final attempt is durable. The interrupted chunks stay visible live.
+                wire::SessionUpdate::AgentThought(m) => {
+                    assert!(m.content.value().is_some_and(Vec::is_empty));
+                    assert!(live_content.remove(&m.message_id).is_some());
+                    continue;
+                }
+                wire::SessionUpdate::Notice(n) if n.title == "Response interrupted" => {
                     assert!(replacement && interrupted.is_empty());
                     assert_eq!(live_ids.len(), 5);
                     interrupted = live_ids.split_off(1);
+                    assert!(interrupted.iter().all(|id| !live_content.contains_key(id)));
                     continue;
                 }
                 wire::SessionUpdate::UserMessage(m) => {

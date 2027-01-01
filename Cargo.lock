@@ -254,9 +254,9 @@ dependencies = [
 
 [[package]]
 name = "agentkit-loop"
-version = "0.13.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61e2eef6fe7da1f285a504b22b3d45f7dd20e5bdac5d12f38ef27a5e61d3336e"
+checksum = "995167de75f92b71c411ec96ed3a5517d2277ce24766a42fdc014f4ec96adf74"
 dependencies = [
  "agentkit-core",
  "agentkit-task-manager",
@@ -347,9 +347,9 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-openai"
-version = "0.13.1"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d723401f75829db4e4699b3f301bc682288eb36964b83f7bb2e2972f3ab3e5af"
+checksum = "dd4c275ba3ff06f6eb577029e8f4d4c14ce9a9d4702381733780c792961033c1"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-core",

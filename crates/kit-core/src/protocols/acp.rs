@@ -1631,10 +1631,7 @@ impl LoopObserver for ResponseInterruptionNoticeObserver {
         if matches!(&event.event, AgentEvent::ResponseAttemptSuperseded) {
             let notification = SessionNotification::new(
                 self.session_id.clone(),
-                SessionUpdate::Notice(Notice::new(
-                    NoticeSeverity::Warning,
-                    "Response interrupted; replacement follows",
-                )),
+                SessionUpdate::Notice(Notice::new(NoticeSeverity::Warning, "Response interrupted")),
             );
             if let Err(error) = self.client.notify_session(notification) {
                 tracing::debug!(%error, "failed to queue ACP v1 interruption notice");
@@ -2258,9 +2255,8 @@ impl Server {
             additional_directories,
             integration: Arc::new(observer),
             cancellation: handle.cancellation_handle(),
-            // An interruption notice separates divergent output on v1. Without
-            // notices the client has no way to distinguish two answers.
-            response_attempt_replacement: notices_supported,
+            // Even notice-capable v1 clients cannot retract published chunks.
+            response_attempt_replacement: false,
         };
         let driver = match runtime
             .start_acp_driver_with_mcp(context, &mut claim, forked, mcp)
@@ -3772,47 +3768,63 @@ async fn prompt_step<S: ModelSession>(
     background: Option<(&TaskManagerHandle, &BackgroundJobs)>,
     progress: &mut PromptSteps,
 ) -> Result<Option<LoopStep>, LoopError> {
-    // Box the per-step driver future once per turn/tool step rather than
-    // boxing every streamed `next_event` token, keeping ACP worker stacks
-    // small in debug builds with zero per-token heap allocation.
-    let step = progress
-        .assignment
-        .step(
-            allow_follow_up,
-            Box::pin(driver.next_with_cancellation(cancellation.clone())),
+    let mut failed = None;
+    loop {
+        // Box the per-step driver future once per turn/tool step rather than
+        // boxing every streamed `next_event` token, keeping ACP worker stacks
+        // small in debug builds with zero per-token heap allocation.
+        let step = progress
+            .assignment
+            .step(
+                allow_follow_up,
+                Box::pin(driver.next_with_cancellation(cancellation.clone())),
+            )
+            .await;
+        if matches!(
+            step,
+            Ok(LoopStep::Interrupt(LoopInterrupt::AwaitingInput(_)))
+        ) {
+            if let Some(error) = failed {
+                return Err(error);
+            }
+            if let Some(result) = progress.pending.take() {
+                return Ok(Some(LoopStep::Finished(result)));
+            }
+        }
+        // A real step supersedes the provisional result; an empty probe above
+        // must preserve its stop reason and any Persistent reminder.
+        progress.pending = None;
+        let Some((tasks, jobs)) = background.filter(|_| allow_follow_up) else {
+            return step.map(Some);
+        };
+        match step {
+            Ok(LoopStep::Finished(result))
+                if settle_handoff && crate::modes::is_handoff(&result) =>
+            {
+                progress.pending = Some(result);
+                failed = None;
+            }
+            // Probe only for detached results; never replay the user input.
+            Err(error) if failed.is_none() && progress.assignment.can_probe_detached(&error) => {
+                failed = Some(error);
+            }
+            other => return other.map(Some),
+        }
+        match select(
+            std::pin::pin!(cancellation.cancelled()),
+            std::pin::pin!(settle_background_jobs(tasks, jobs)),
         )
-        .await;
-    if matches!(
-        step,
-        Ok(LoopStep::Interrupt(LoopInterrupt::AwaitingInput(_)))
-    ) && let Some(result) = progress.pending.take()
-    {
-        return Ok(Some(LoopStep::Finished(result)));
-    }
-    // A real step supersedes the provisional result; an empty probe above
-    // must preserve its stop reason and any Persistent reminder.
-    progress.pending = None;
-    let Some((tasks, jobs)) = background.filter(|_| allow_follow_up) else {
-        return step.map(Some);
-    };
-    match step {
-        Ok(LoopStep::Finished(result)) if settle_handoff && crate::modes::is_handoff(&result) => {
-            progress.pending = Some(result);
+        .await
+        {
+            Either::Left(((), _)) => return Err(LoopError::Cancelled),
+            Either::Right((result, _)) => {
+                result.map_err(|error| LoopError::InvalidState(error.to_string()))?;
+            }
         }
-        other => return other.map(Some),
-    }
-    match select(
-        std::pin::pin!(cancellation.cancelled()),
-        std::pin::pin!(settle_background_jobs(tasks, jobs)),
-    )
-    .await
-    {
-        Either::Left(((), _)) => return Err(LoopError::Cancelled),
-        Either::Right((result, _)) => {
-            result.map_err(|error| LoopError::InvalidState(error.to_string()))?;
+        if failed.is_none() {
+            return Ok(None);
         }
     }
-    Ok(None)
 }
 
 async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
@@ -7729,7 +7741,7 @@ pub(super) mod tests {
             panic!("expected notice before replacement output");
         };
         assert_eq!(notice.severity, NoticeSeverity::Warning);
-        assert_eq!(notice.title, "Response interrupted; replacement follows");
+        assert_eq!(notice.title, "Response interrupted");
 
         let Some(AcpClientMessage::SessionNotification(replacement)) = messages.recv().await else {
             panic!("expected replacement output");
@@ -7931,6 +7943,21 @@ pub(super) mod tests {
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             Ok(self.events.pop_front())
         }
+    }
+
+    fn blocking_tools(entered: &Arc<AtomicBool>, release: &Arc<Notify>) -> ToolRegistry {
+        ToolRegistry::new().with(BlockingTool {
+            spec: ToolSpec {
+                name: ToolName::new(agentkit_tool_compose::COMPOSE_TOOL_NAME),
+                description: "controlled compose tool".into(),
+                input_schema: json!({"type": "object", "additionalProperties": false}),
+                output_schema: None,
+                annotations: ToolAnnotations::default(),
+                metadata: MetadataMap::new(),
+            },
+            entered: Arc::clone(entered),
+            release: Arc::clone(release),
+        })
     }
 
     pub(super) struct BlockingTool {
@@ -8555,6 +8582,7 @@ pub(super) mod tests {
 
     #[derive(Clone)]
     struct BrokenStream {
+        visible: bool,
         interrupted: Option<Vec<Arc<Item>>>,
         release: Arc<Notify>,
         detach: bool,
@@ -8589,12 +8617,27 @@ pub(super) mod tests {
             if std::mem::take(&mut self.detach) {
                 return script.begin_turn(request, None).await;
             }
-            if request.transcript.last().unwrap().kind == ItemKind::User {
+            if !self.visible && request.transcript.last().unwrap().kind == ItemKind::User {
                 return Err(agentkit_loop::inference::StopReason::InvalidInput.error());
             }
             self.release.notify_one();
             match &mut self.interrupted {
                 None => {
+                    if self.visible {
+                        self.interrupted = Some(Vec::new());
+                        return Ok(ScriptTurn {
+                            events: VecDeque::from([
+                                ModelTurnEvent::Delta(Delta::BeginPart {
+                                    part_id: PartId::new("partial"),
+                                    kind: PartKind::Text,
+                                }),
+                                ModelTurnEvent::Delta(Delta::AppendText {
+                                    part_id: PartId::new("partial"),
+                                    chunk: "partial".into(),
+                                }),
+                            ]),
+                        });
+                    }
                     self.interrupted = Some(request.transcript);
                     return Ok(ScriptTurn {
                         events: VecDeque::new(),
@@ -8625,6 +8668,15 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn persistent_replay_does_not_consume_unrelated_results() {
+        check_interrupted_worker(false).await;
+    }
+
+    #[tokio::test]
+    async fn persistent_irrevocable_output_requires_a_detached_result() {
+        check_interrupted_worker(true).await;
+    }
+
+    async fn check_interrupted_worker(visible: bool) {
         for (detach, settle_handoff) in [(false, false), (true, false), (false, true), (true, true)]
         {
             let entered = Arc::new(AtomicBool::new(false));
@@ -8634,20 +8686,10 @@ pub(super) mod tests {
                     RoutingDecision::ForegroundThenDetachAfter(Duration::ZERO)
                 });
             let tasks = manager.handle();
-            let tools = ToolRegistry::new().with(BlockingTool {
-                spec: ToolSpec {
-                    name: ToolName::new(agentkit_tool_compose::COMPOSE_TOOL_NAME),
-                    description: "controlled compose tool".into(),
-                    input_schema: json!({"type": "object", "additionalProperties": false}),
-                    output_schema: None,
-                    annotations: ToolAnnotations::default(),
-                    metadata: MetadataMap::new(),
-                },
-                entered: Arc::clone(&entered),
-                release: Arc::clone(&release),
-            });
+            let tools = blocking_tools(&entered, &release);
             let mut driver = Agent::builder()
                 .model(BrokenStream {
+                    visible,
                     release,
                     detach,
                     interrupted: None,
@@ -8697,7 +8739,15 @@ pub(super) mod tests {
                     matches!(result, Ok(LoopStep::Finished(r)) if crate::modes::is_handoff(&r))
                 );
             } else {
-                assert!(matches!(result, Err(LoopError::ProviderFailure(_))));
+                use agentkit_loop::ProviderFailureReason as Reason;
+                let expected = if visible {
+                    Reason::Protocol
+                } else {
+                    Reason::InvalidRequest
+                };
+                assert!(
+                    matches!(result, Err(LoopError::ProviderFailure(f)) if f.reason == expected)
+                );
             }
         }
     }
@@ -8882,18 +8932,7 @@ pub(super) mod tests {
         let task_manager = AsyncTaskManager::new()
             .routing(|_request: &agentkit_tools_core::ToolRequest| RoutingDecision::Foreground);
         let tasks = task_manager.handle();
-        let tools = ToolRegistry::new().with(BlockingTool {
-            spec: ToolSpec {
-                name: ToolName::new(agentkit_tool_compose::COMPOSE_TOOL_NAME),
-                description: "controlled compose tool".into(),
-                input_schema: json!({"type": "object", "additionalProperties": false}),
-                output_schema: None,
-                annotations: ToolAnnotations::default(),
-                metadata: MetadataMap::new(),
-            },
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
-        });
+        let tools = blocking_tools(&entered, &release);
         let mut driver = Agent::builder()
             .model(ScriptAdapter {
                 turns: Arc::clone(&turns),
@@ -9205,18 +9244,7 @@ pub(super) mod tests {
             .routing(|_request: &agentkit_tools_core::ToolRequest| RoutingDecision::Foreground);
         let tasks = task_manager.handle();
         let background_jobs = BackgroundJobs::default();
-        let tools = ToolRegistry::new().with(BlockingTool {
-            spec: ToolSpec {
-                name: ToolName::new(agentkit_tool_compose::COMPOSE_TOOL_NAME),
-                description: "controlled compose tool".into(),
-                input_schema: json!({"type": "object", "additionalProperties": false}),
-                output_schema: None,
-                annotations: ToolAnnotations::default(),
-                metadata: MetadataMap::new(),
-            },
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
-        });
+        let tools = blocking_tools(&entered, &release);
         let (turn_states_tx, mut turn_states_rx) = mpsc::unbounded_channel();
         let observed_handoff = Arc::new(AtomicBool::new(false));
         let handoff = observed_handoff.clone();

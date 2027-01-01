@@ -141,6 +141,22 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_structured_answer_is_absent_after_replay() {
+        let mut messages = Messages::default();
+        for update in [
+            json!({"sessionUpdate":"agent_message_chunk", "messageId":"old", "content":{"type":"text","text":r#"{"answer":"old"#}}),
+            json!({"sessionUpdate":"agent_message", "messageId":"old", "content":[]}),
+            json!({"sessionUpdate":"notice", "severity":"warning", "title":"Response interrupted"}),
+            json!({"sessionUpdate":"agent_message_chunk", "messageId":"new", "content":{"type":"text","text":r#"{"answer":"new"}"#}}),
+        ] {
+            if let Some(update) = parse(&update).unwrap() {
+                assert!(messages.record(update));
+            }
+        }
+        assert_eq!(messages.finish(), r#"{"answer":"new"}"#);
+    }
+
+    #[test]
     fn non_text_first_chunk_reserves_message_order() {
         let mut messages = Messages::default();
         let image = json!({"sessionUpdate":"agent_message_chunk", "messageId":"a", "content":{"type":"image","data":"aGVsbG8=","mimeType":"image/png"}});
