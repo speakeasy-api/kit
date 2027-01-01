@@ -153,12 +153,13 @@ fn entry<'a>(
 
 // Stop at the first message that doesn't fit: never imply an older request
 // was the latest, or keep an attachment separately from its message.
-fn render(
+fn render_with_exports(
     users: &[Arc<Item>],
     session: &str,
     budget: usize,
     store: &FileStore,
     cancellation: Option<&TurnCancellation>,
+    mut deferred: Option<&mut Vec<CheckpointImage>>,
 ) -> Vec<String> {
     let cancelled = || cancellation.is_some_and(TurnCancellation::is_cancelled);
     let mut remaining = budget.saturating_sub(USER_MESSAGES_HEADER.len());
@@ -208,7 +209,9 @@ fn render(
             if cancelled() {
                 return Vec::new();
             }
-            if image.persist().is_err() {
+            if let Some(exports) = &mut deferred {
+                exports.push(image);
+            } else if image.persist().is_err() {
                 message.replace_range(range, UNAVAILABLE);
             }
         }
@@ -219,6 +222,90 @@ fn render(
     }
     messages.reverse();
     messages
+}
+
+fn render(
+    users: &[Arc<Item>],
+    session: &str,
+    budget: usize,
+    store: &FileStore,
+    cancellation: Option<&TurnCancellation>,
+) -> Vec<String> {
+    render_with_exports(users, session, budget, store, cancellation, None)
+}
+
+// A hook may deny compaction, supply a checkpoint, or redact individual
+// references. Do not publish any bytes until the final text is known.
+#[derive(Default)]
+pub(super) struct PendingExports(Vec<CheckpointImage>);
+
+impl PendingExports {
+    pub(super) async fn preview(
+        users: Vec<Arc<Item>>,
+        session: SessionId,
+        budget: usize,
+        store: FileStore,
+        cancellation: Option<TurnCancellation>,
+    ) -> (Vec<String>, Self) {
+        tokio::task::spawn_blocking(move || {
+            let mut exports = Self::default();
+            let messages = render_with_exports(
+                &users,
+                session.as_str(),
+                budget,
+                &store,
+                cancellation.as_ref(),
+                Some(&mut exports.0),
+            );
+            (messages, exports)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    pub(super) async fn publish(self, item: &mut Item, cancellation: Option<TurnCancellation>) {
+        if self.0.is_empty() {
+            return;
+        }
+        let Some(Part::Text(text)) = item.parts.first_mut() else {
+            return;
+        };
+        let accepted = text.text.clone();
+        let failed = tokio::task::spawn_blocking(move || {
+            let mut failed = Vec::new();
+            for image in self.0 {
+                if cancellation
+                    .as_ref()
+                    .is_some_and(TurnCancellation::is_cancelled)
+                {
+                    break;
+                }
+                let Some(path) = image.path.to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if accepted.contains(&path) && image.persist().is_err() {
+                    failed.push(path);
+                }
+            }
+            failed
+        })
+        .await
+        .unwrap_or_default();
+        for path in failed {
+            text.text = text.text.replace(&path, UNAVAILABLE);
+            if let Some(entries) = item
+                .metadata
+                .get_mut(super::USER_MESSAGES_KEY)
+                .and_then(|v| v.as_array_mut())
+            {
+                for value in entries {
+                    if let Some(entry) = value.as_str() {
+                        *value = entry.replace(&path, UNAVAILABLE).into();
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(super) async fn user_messages(
@@ -338,6 +425,35 @@ mod tests {
             render(&users, "test", 8000, &store, None),
             [format!("{UNAVAILABLE}\n  compare with\n  {UNAVAILABLE}")]
         );
+    }
+
+    #[tokio::test]
+    async fn hook_preview_publishes_only_paths_in_the_accepted_text() {
+        let root = tempfile::tempdir().unwrap();
+        let store = FileStore::for_checkpoint_test(root.path());
+        let session = crate::session::new_id();
+        let bytes = png();
+        let path = store
+            .prepare_checkpoint_image(&session, &bytes)
+            .unwrap()
+            .path;
+        for keep in [false, true] {
+            let users = vec![user(vec![photo(DataRef::inline_bytes(bytes.clone()))])];
+            let (entries, pending) =
+                PendingExports::preview(users, session.clone().into(), 4096, store.clone(), None)
+                    .await;
+            assert!(!path.exists());
+            let mut item = Item::text(
+                agentkit_core::ItemKind::User,
+                if keep {
+                    entries[0].clone()
+                } else {
+                    "redacted".into()
+                },
+            );
+            pending.publish(&mut item, None).await;
+            assert_eq!(path.exists(), keep);
+        }
     }
 
     #[test]

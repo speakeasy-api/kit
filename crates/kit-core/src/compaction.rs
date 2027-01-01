@@ -2355,7 +2355,7 @@ fn prior_checkpoint_body(item: &Item) -> Option<&str> {
 
 // Prior verbatim messages can age out on this turn. Include them in the
 // bounded historical input, not in the irreducible checkpoint body.
-fn prior_messages(request: &SummaryRequest) -> Option<(&Item, bool, String)> {
+fn prior_messages(request: &SummaryRequest) -> Option<Item> {
     let item = request
         .items
         .iter()
@@ -2363,7 +2363,7 @@ fn prior_messages(request: &SummaryRequest) -> Option<(&Item, bool, String)> {
         .find(|item| is_compaction_summary(item))?;
     let body = unwrap_compaction_summary(item_text(item)?);
     let appendix = body.strip_prefix(prior_checkpoint_body(item)?)?;
-    (!appendix.is_empty()).then(|| (item.as_ref(), false, appendix.to_owned()))
+    (!appendix.is_empty()).then(|| Item::text(ItemKind::User, appendix))
 }
 
 fn prior_checkpoint_section(request: &SummaryRequest) -> String {
@@ -2481,7 +2481,12 @@ fn build_summary_prompt(request: &SummaryRequest) -> Result<String, CompactionEr
     const CLOSING: &str = "\n</conversation>";
 
     let mut rendered_items: Vec<(&Item, bool, String)> = Vec::with_capacity(request.items.len());
-    rendered_items.extend(prior_messages(request));
+    let appendix = prior_messages(request);
+    if let Some(item) = &appendix
+        && let Some(text) = item_text(item)
+    {
+        rendered_items.push((item, false, text.to_owned()));
+    }
     let mut items_len = rendered_items.first().map_or(0, |(_, _, text)| text.len());
     for item in request
         .items
@@ -2575,7 +2580,12 @@ fn bounded_summary_prompt(
     marker: &str,
 ) -> Result<String, CompactionError> {
     let mut rendered_items: Vec<(&Item, bool, String)> = Vec::with_capacity(request.items.len());
-    rendered_items.extend(prior_messages(request));
+    let appendix = prior_messages(request);
+    if let Some(item) = &appendix
+        && let Some(text) = item_text(item)
+    {
+        rendered_items.push((item, false, text.to_owned()));
+    }
     for item in request
         .items
         .iter()
@@ -3245,8 +3255,9 @@ impl CompactionStrategy for SummarizeForContinuation {
             Some(hooks) => hooks.intercepts_compaction().await.unwrap_or(true),
             None => false,
         };
+        let mut pending = images::PendingExports::default();
         if intercepts && let Some(store) = &self.store {
-            let messages = images::user_messages(
+            let (messages, exports) = images::PendingExports::preview(
                 users.clone(),
                 self.owner.clone(),
                 message_budget,
@@ -3254,6 +3265,7 @@ impl CompactionStrategy for SummarizeForContinuation {
                 ctx.cancellation.clone(),
             )
             .await;
+            pending = exports;
             summary_metadata.insert(USER_MESSAGES_KEY.into(), messages.into());
         }
         let mut summary = backend
@@ -3285,9 +3297,11 @@ impl CompactionStrategy for SummarizeForContinuation {
                     );
                 }
             }
+            pending.publish(item, ctx.cancellation.clone()).await;
+            // A text replacement cannot close an interrupted worker.
+            item.metadata.extend(worker_metadata);
             if !summary.metadata.contains_key(HOOK_REPLACED) {
                 pursuit::pin(item, direction);
-                item.metadata.extend(worker_metadata);
                 pursuit::pin_reply(item, reply);
                 pursuit::pin_attachments(item, attachments);
                 work_history.save(item);
@@ -5269,6 +5283,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn retry_excerpts_the_appendix_without_repeating_the_generated_checkpoint() {
+        let mut item = Item::text(ItemKind::User, format_compaction_summary("UNIQUE_BODY"));
+        item.metadata
+            .insert(COMPACTION_SUMMARY_METADATA_KEY.into(), true.into());
+        append_user_messages(&mut item, vec!["wait for approval ".repeat(700)]);
+        let request = SummaryRequest::new(shared([item]), CompactionReason::Manual);
+        let prompt = smaller_summary_prompt(&request, 2048).unwrap();
+        assert!(prompt.len() <= 2048);
+        assert_eq!(prompt.matches("UNIQUE_BODY").count(), 1);
+        assert!(prompt.contains("wait for approval"));
+    }
+
+    #[tokio::test]
+    async fn denied_compaction_does_not_export_the_rejected_appendix() {
+        use crate::ahp::test_support::{hooks, intercept};
+        let (mut backend, _requests) = rejecting_backend(false, usize::MAX);
+        let (hooks, hook_backend) = hooks(vec![intercept(&["context.compact.before"])]);
+        hook_backend.respond(
+            "context.compact.before",
+            json!([{"type":"deny", "reason":"retain original context"}]),
+        );
+        backend.hooks = Some(hooks.clone());
+        let root = tempfile::tempdir().unwrap();
+        let store = FileStore::for_checkpoint_test(root.path());
+        let mut strategy = test_strategy();
+        strategy.hooks = Some(hooks);
+        let mut output = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut output, image::ImageFormat::Png)
+            .unwrap();
+        let png = output.into_inner();
+        let path = store
+            .prepare_checkpoint_image(strategy.owner.as_str(), &png)
+            .unwrap()
+            .path;
+        strategy.store = Some(store);
+        let mut ctx = CompactionContext::new().with_backend(&backend);
+        let user = Item::new(
+            ItemKind::User,
+            vec![
+                Part::text("inspect screenshot"),
+                Part::media(
+                    agentkit_core::Modality::Image,
+                    "image/png",
+                    DataRef::inline_bytes(png),
+                ),
+            ],
+        );
+        let result = strategy
+            .apply(
+                CompactionRequest::new(
+                    shared([user, Item::text(ItemKind::Assistant, "done")]),
+                    CompactionReason::Manual,
+                ),
+                &mut ctx,
+            )
+            .await;
+        assert!(
+            matches!(result, Err(CompactionError::Failed(error)) if error.starts_with("compaction denied by agent hook:"))
+        );
+        assert!(!path.exists());
+    }
+
     #[tokio::test]
     async fn recovery_can_shrink_only_the_previous_appendix() {
         let mut previous = Item::text(ItemKind::User, format_compaction_summary("generated"));
@@ -5307,12 +5385,17 @@ mod tests {
         backend.hooks = Some(hooks.clone());
         let mut strategy = test_strategy();
         strategy.hooks = Some(hooks);
+        let mut decision = Item::text(ItemKind::Assistant, "Next: measure labels");
+        decision
+            .metadata
+            .insert("kit.persistent.assignment".into(), "Measure labels".into());
         let mut ctx = CompactionContext::new().with_backend(&backend);
         let result = strategy
             .apply(
                 CompactionRequest::new(
                     shared([
                         Item::text(ItemKind::User, "client identifier: example-secret"),
+                        pursuit::assignment(&decision).unwrap(),
                         Item::text(ItemKind::Assistant, "done"),
                     ]),
                     CompactionReason::Manual,
@@ -5328,6 +5411,7 @@ mod tests {
         );
         let item = &result.transcript[0];
         assert_eq!(prior_checkpoint_body(item), Some("redacted"));
+        assert!(pursuit::unfinished_worker(&result.transcript));
         assert!(
             !serde_json::to_string(item.as_ref())
                 .unwrap()
