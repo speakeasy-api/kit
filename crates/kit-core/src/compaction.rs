@@ -3298,14 +3298,16 @@ impl CompactionStrategy for SummarizeForContinuation {
                 }
             }
             pending.publish(item, ctx.cancellation.clone()).await;
-            // A text replacement cannot close an interrupted worker.
-            item.metadata.extend(worker_metadata);
-            if !summary.metadata.contains_key(HOOK_REPLACED) {
+            if summary.metadata.contains_key(HOOK_REPLACED) {
+                pursuit::redact_assignment(&mut worker_metadata);
+            } else {
                 pursuit::pin(item, direction);
                 pursuit::pin_reply(item, reply);
                 pursuit::pin_attachments(item, attachments);
                 work_history.save(item);
             }
+            // Open state and pending call IDs survive even without an assignment.
+            item.metadata.extend(worker_metadata);
         }
         for (index, item) in summary.items.iter_mut().enumerate() {
             let item = Arc::make_mut(item);
@@ -5386,9 +5388,10 @@ mod tests {
         let mut strategy = test_strategy();
         strategy.hooks = Some(hooks);
         let mut decision = Item::text(ItemKind::Assistant, "Next: measure labels");
-        decision
-            .metadata
-            .insert("kit.persistent.assignment".into(), "Measure labels".into());
+        decision.metadata.insert(
+            "kit.persistent.assignment".into(),
+            "Inspect example-secret".into(),
+        );
         let mut ctx = CompactionContext::new().with_backend(&backend);
         let result = strategy
             .apply(
@@ -5412,6 +5415,14 @@ mod tests {
         let item = &result.transcript[0];
         assert_eq!(prior_checkpoint_body(item), Some("redacted"));
         assert!(pursuit::unfinished_worker(&result.transcript));
+        let mut projected = result.transcript.clone();
+        pursuit::project(&mut projected);
+        assert_eq!(projected, result.transcript);
+        assert!(
+            !serde_json::to_string(&projected)
+                .unwrap()
+                .contains("example-secret")
+        );
         assert!(
             !serde_json::to_string(item.as_ref())
                 .unwrap()

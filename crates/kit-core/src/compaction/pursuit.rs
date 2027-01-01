@@ -306,14 +306,17 @@ pub(super) fn mark_split_start(items: &mut [Arc<Item>], split: usize) {
 }
 
 pub(super) struct Worker<'a> {
-    instruction: &'a str,
+    // A replacement hook can remove the assignment without closing the worker.
+    instruction: Option<&'a str>,
     open: bool,
     pending: BTreeSet<&'a str>,
 }
 
 impl Worker<'_> {
     pub(super) fn pin(&self, metadata: &mut agentkit_core::MetadataMap) {
-        metadata.insert(CHECKPOINT.into(), self.instruction.into());
+        if let Some(instruction) = self.instruction {
+            metadata.insert(CHECKPOINT.into(), instruction.into());
+        }
         metadata.insert(UNFINISHED_WORKER.into(), self.open.into());
         if !self.pending.is_empty() {
             metadata.insert(
@@ -322,6 +325,10 @@ impl Worker<'_> {
             );
         }
     }
+}
+
+pub(super) fn redact_assignment(metadata: &mut agentkit_core::MetadataMap) {
+    metadata.remove(CHECKPOINT);
 }
 
 /// Replay only the last assignment. A completed reply closes admission to
@@ -336,7 +343,10 @@ pub(super) fn worker(history: &[Arc<Item>]) -> Option<Worker<'_>> {
     let boundary = &history[index];
     let mut worker = if is_compaction_summary(boundary) {
         Worker {
-            instruction: boundary.metadata.get(CHECKPOINT)?.as_str()?,
+            instruction: boundary
+                .metadata
+                .get(CHECKPOINT)
+                .and_then(|value| value.as_str()),
             open: boundary.metadata.get(UNFINISHED_WORKER)?.as_bool()?,
             pending: boundary
                 .metadata
@@ -351,7 +361,7 @@ pub(super) fn worker(history: &[Arc<Item>]) -> Option<Worker<'_>> {
         return None;
     } else {
         Worker {
-            instruction: super::item_text(boundary)?,
+            instruction: Some(super::item_text(boundary)?),
             open: true,
             pending: BTreeSet::new(),
         }
@@ -427,8 +437,9 @@ pub(crate) fn project(transcript: &mut Vec<Arc<Item>>) {
         .iter()
         .rposition(|item| is_compaction_summary(item))
         && let Some(worker) = worker(&transcript[index..]).filter(|worker| worker.open)
+        && let Some(text) = worker.instruction
     {
-        let instruction = Item::notification(worker.instruction);
+        let instruction = Item::notification(text);
         transcript.insert(index + 1, instruction.into());
     }
     transcript.retain(|item| !item.metadata.contains_key(DECISION));
