@@ -1253,7 +1253,7 @@ fn subscription_responses_config(
         .with_endpoint(endpoint)
         .with_transport(OpenAIResponsesTransport::Auto)
         .with_progress_timeouts(Some(progress_timeout), Some(progress_timeout))
-        .with_hedge_delay(hedge_delay(reasoning_effort))
+        .with_hedge_delay(hedge_delay(None))
         .with_websocket_no_proxy(true)
         .with_originator("kit")
         .with_user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))
@@ -1266,9 +1266,16 @@ fn subscription_responses_config(
         })
         .with_resilience(resilience);
     if let Some(effort) = reasoning_effort {
-        config = config.with_reasoning_effort(effort.wire_id());
+        config = with_effort(config, effort);
     }
     config
+}
+
+// Discovery can supply the effort after startup, and the hedge delay depends on it.
+fn with_effort(config: OpenAIResponsesConfig, effort: ReasoningEffort) -> OpenAIResponsesConfig {
+    config
+        .with_reasoning_effort(effort.wire_id())
+        .with_hedge_delay(hedge_delay(Some(effort)))
 }
 
 // Only the session's authenticated discovery worker publishes these values.
@@ -1734,10 +1741,7 @@ impl ModelSession for OpenAiSubscriptionSession {
             && let Some(discovered) = self.context_window.value.get()
         {
             if let Some(effort) = discovered.hint {
-                let config = pending
-                    .config
-                    .clone()
-                    .with_reasoning_effort(effort.wire_id());
+                let config = with_effort(pending.config.clone(), effort);
                 let adapter = OpenAIResponsesAdapter::with_client(config, pending.client.clone());
                 let mut inner = adapter.start_session(pending.session.clone()).await?;
                 inner.set_retry_observer(pending.retry_observer.clone());
@@ -2962,8 +2966,19 @@ mod tests {
         ] {
             assert!(hedge_delay(effort).is_some_and(|delay| delay < PROGRESS_TIMEOUT));
         }
-        let above_high = ReasoningEffort::try_from("xhigh".to_owned()).unwrap();
-        assert_eq!(hedge_delay(Some(above_high)), None);
+    }
+
+    #[test]
+    fn effort_found_after_startup_updates_the_hedge_delay() {
+        let config = OpenAIResponsesConfig::chatgpt_private(
+            "gpt-5.4",
+            Authentication::bearer("loopback-only"),
+        )
+        .with_hedge_delay(hedge_delay(None));
+        assert!(format!("{config:?}").contains("hedge_delay: Some(180s)"));
+        let xhigh = ReasoningEffort::try_from("xhigh".to_owned()).unwrap();
+        let config = with_effort(config, xhigh);
+        assert!(format!("{config:?}").contains("hedge_delay: None"));
     }
 
     #[test]

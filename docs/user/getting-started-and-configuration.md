@@ -55,6 +55,13 @@ automatically and require no additional configuration. Kit retries temporary fai
 when it is safe to do so; if a request fails, it reports the error rather than risk
 silently repeating an accepted request.
 
+There is one exception. OpenAI sometimes accepts a request and then goes silent. After
+2 minutes at `low` or `medium` effort, or 3 minutes at `high` or the default, Kit sends
+the request once more on a second WebSocket connection, keeps the first one open, and
+uses whichever answers first. Higher efforts are not repeated this way, because long
+silences are normal there. Both requests can count against your subscription usage, but
+Kit reports only the usage of the one it used.
+
 Run `/effort` in the TUI to see the reasoning levels Kit supports for the selected
 subscription model. For example, if the picker lists `xhigh`, use `/effort xhigh`
 or pass `--reasoning-effort xhigh` on the command line. When the catalog omits
