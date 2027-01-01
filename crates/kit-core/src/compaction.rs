@@ -23,6 +23,7 @@ use std::{
 use crate::session::SessionObserver;
 
 mod background;
+mod images;
 pub mod policy;
 pub(crate) mod pursuit;
 
@@ -134,6 +135,49 @@ pub(crate) fn unwrap_compaction_summary(text: &str) -> &str {
     text.strip_prefix(COMPACTION_SUMMARY_OPEN)
         .and_then(|rest| rest.strip_suffix(COMPACTION_SUMMARY_CLOSE))
         .unwrap_or(text)
+}
+
+const USER_MESSAGES_HEADER: &str = "\n\n## Recent user messages (verbatim, oldest first)\n";
+
+const USER_MESSAGE_PREFIX: &str = "\n- ";
+
+// The rendered entries preserve message boundaries, including image-only
+// turns. Older checkpoints have only pursuit's text directions.
+const USER_MESSAGES_KEY: &str = "kit.compaction.user_messages";
+
+fn checkpoint_messages(item: &Item) -> Vec<&str> {
+    if let Some(values) = item
+        .metadata
+        .get(USER_MESSAGES_KEY)
+        .and_then(|v| v.as_array())
+        && let Some(messages) = values
+            .iter()
+            .map(|v| v.as_str())
+            .collect::<Option<Vec<_>>>()
+    {
+        return messages;
+    }
+    pursuit::pinned_direction(item).collect()
+}
+
+fn append_user_messages(item: &mut Item, messages: Vec<String>) {
+    let Some(Part::Text(part)) = item.parts.first_mut() else {
+        return;
+    };
+    let Some(body) = part.text.strip_suffix(COMPACTION_SUMMARY_CLOSE) else {
+        return;
+    };
+    if !messages.is_empty() {
+        part.text.truncate(body.len());
+        part.text.push_str(USER_MESSAGES_HEADER);
+        for message in &messages {
+            part.text.push_str(USER_MESSAGE_PREFIX);
+            part.text.push_str(message);
+        }
+        part.text.push_str(COMPACTION_SUMMARY_CLOSE);
+    }
+    item.metadata
+        .insert(USER_MESSAGES_KEY.into(), messages.into());
 }
 
 fn item_text(item: &Item) -> Option<&str> {
@@ -2214,7 +2258,10 @@ where
         },
         CompactionPipeline::new()
             .with_strategy(DropReasoningStrategy::new())
-            .with_strategy(SummarizeForContinuation::default()),
+            .with_strategy(SummarizeForContinuation {
+                recent_tokens: RECENT_TOKENS,
+                owner: backend.owner_session_id.clone(),
+            }),
     )
     .with_backend(backend)
 }
@@ -2227,14 +2274,33 @@ struct KitCompactionBackend<M> {
     hooks: Option<Arc<crate::ahp::Hooks>>,
 }
 
+// Rebuild the appendix outside the summarizer's protected input budget. Match
+// the actual pinned suffix: a heading alone could be part of the model's text.
+fn prior_checkpoint_body(item: &Item) -> Option<&str> {
+    let body = unwrap_compaction_summary(item_text(item)?);
+    let mut rest = body;
+    for message in checkpoint_messages(item).into_iter().rev() {
+        let Some(prefix) = rest
+            .strip_suffix(message)
+            .and_then(|s| s.strip_suffix(USER_MESSAGE_PREFIX))
+        else {
+            break;
+        };
+        if let Some(summary) = prefix.strip_suffix(USER_MESSAGES_HEADER) {
+            return Some(summary);
+        }
+        rest = prefix;
+    }
+    Some(body)
+}
+
 fn prior_checkpoint_section(request: &SummaryRequest) -> String {
     request
         .items
         .iter()
         .rev()
         .find(|item| is_compaction_summary(item))
-        .and_then(|item| item_text(item))
-        .map(unwrap_compaction_summary)
+        .and_then(|item| prior_checkpoint_body(item))
         .map(|previous| {
             format!(
                 "\n\nHere is the prior checkpoint:\n\n<prior-checkpoint>\n{previous}\n</prior-checkpoint>\n\n{SUMMARY_UPDATE}"
@@ -2894,14 +2960,7 @@ impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
 /// marker alone determines whether the command starts another model turn.
 struct SummarizeForContinuation {
     recent_tokens: usize,
-}
-
-impl Default for SummarizeForContinuation {
-    fn default() -> Self {
-        Self {
-            recent_tokens: RECENT_TOKENS,
-        }
-    }
+    owner: SessionId,
 }
 
 #[async_trait]
@@ -2997,10 +3056,11 @@ impl CompactionStrategy for SummarizeForContinuation {
             summarized.push(previous);
         }
         summarized.extend_from_slice(head);
+        let prompt_budget = summary_prompt_budget(&request.transcript);
         let mut summary_metadata = MetadataMap::new();
         summary_metadata.insert(
             SUMMARY_PROMPT_BUDGET_METADATA_KEY.into(),
-            serde_json::Value::from(summary_prompt_budget(&request.transcript) as u64),
+            serde_json::Value::from(prompt_budget as u64),
         );
         let next_user_item = match manual.as_ref().filter(|(_, _, next)| !next.is_empty()) {
             Some((marker, part_index, next)) => Some((
@@ -3065,12 +3125,17 @@ impl CompactionStrategy for SummarizeForContinuation {
                 .iter()
                 .rposition(|item| item.kind == ItemKind::User && !is_compaction_summary(item))
         });
-        let direction = pursuit::direction(
-            summarized
-                .iter()
-                .enumerate()
-                .filter_map(|(i, item)| (Some(i) != retained).then_some(item.as_ref())),
-        );
+        let users: Vec<_> = summarized
+            .iter()
+            .enumerate()
+            .filter(|(i, item)| {
+                Some(*i) != retained
+                    && (is_compaction_summary(item)
+                        || (item.kind == ItemKind::User && manual_message(item).is_none()))
+            })
+            .map(|(_, item)| item.clone())
+            .collect();
+        let direction = pursuit::direction(users.iter().map(AsRef::as_ref));
         let mut worker_metadata = MetadataMap::new();
         if let Some(worker) = pursuit::worker(&summarized) {
             worker.pin(&mut worker_metadata);
@@ -3088,6 +3153,9 @@ impl CompactionStrategy for SummarizeForContinuation {
         let now = Timestamp::now();
         if let Some(item) = summary.items.first_mut() {
             let item = Arc::make_mut(item);
+            let message_budget = (prompt_budget / 8).min(SUMMARY_ITEM_MAX_BYTES) / divisor;
+            let messages = images::user_messages(users, self.owner.clone(), message_budget).await;
+            append_user_messages(item, messages);
             pursuit::pin(item, direction);
             item.metadata.extend(worker_metadata);
             pursuit::pin_reply(item, reply);
@@ -4569,7 +4637,10 @@ mod tests {
     struct FixedBackend;
 
     fn test_strategy() -> SummarizeForContinuation {
-        SummarizeForContinuation { recent_tokens: 1 }
+        SummarizeForContinuation {
+            recent_tokens: 1,
+            owner: crate::session::new_id().into(),
+        }
     }
 
     #[async_trait]
@@ -4996,8 +5067,64 @@ mod tests {
         );
         assert_eq!(
             item_text(&result.transcript[1]).map(unwrap_compaction_summary),
-            Some("summary")
+            Some(format!("summary{USER_MESSAGES_HEADER}\n- older work").as_str())
         );
+    }
+
+    #[test]
+    fn legacy_and_malformed_checkpoints_fall_back_to_text_directions() {
+        let mut item = Item::text(ItemKind::User, "old");
+        pursuit::pin(&mut item, vec!["original".into()]);
+        assert_eq!(checkpoint_messages(&item), ["original"]);
+        item.metadata
+            .insert(USER_MESSAGES_KEY.into(), json!([false]));
+        assert_eq!(checkpoint_messages(&item), ["original"]);
+        item.metadata
+            .insert(USER_MESSAGES_KEY.into(), json!(["image/png: /a.png"]));
+        assert_eq!(checkpoint_messages(&item), ["image/png: /a.png"]);
+    }
+
+    #[tokio::test]
+    async fn checkpoints_carry_original_messages_without_replaying_the_recent_tail() {
+        let directive = "  merge when approved\nthen clean up 🧹  ";
+        let mut transcript = shared([
+            Item::text(ItemKind::User, "x".repeat(70_000)),
+            Item::text(ItemKind::Assistant, "not a request"),
+            Item::new(
+                ItemKind::User,
+                vec![
+                    Part::text(directive),
+                    Part::media(
+                        agentkit_core::Modality::Image,
+                        "image/png",
+                        DataRef::uri("file:///screenshot.png"),
+                    ),
+                ],
+            ),
+            Item::text(ItemKind::User, "follow up"),
+        ]);
+        let mut context = CompactionContext::new().with_backend(&FixedBackend);
+        let first = format!("{directive}\n  image/png: /screenshot.png");
+        for expected in [first.clone(), format!("{first}\n- follow up")] {
+            let result = test_strategy()
+                .apply(
+                    CompactionRequest::new(transcript, CompactionReason::Manual),
+                    &mut context,
+                )
+                .await
+                .unwrap();
+            transcript = result.transcript;
+            let summary = item_text(&transcript[0]).unwrap();
+            assert_eq!(
+                unwrap_compaction_summary(summary),
+                format!("summary{USER_MESSAGES_HEADER}\n- {expected}")
+            );
+            let request = SummaryRequest::new(transcript.clone(), CompactionReason::Manual);
+            let prior = prior_checkpoint_section(&request);
+            assert!(!prior.contains(directive));
+            assert!(!prior.contains("screenshot.png"));
+            transcript.push(Item::text(ItemKind::Assistant, "done").into());
+        }
     }
 
     #[tokio::test]
@@ -5046,6 +5173,7 @@ mod tests {
         let mut context = CompactionContext::new().with_backend(&backend);
         let result = SummarizeForContinuation {
             recent_tokens: usize::MAX,
+            ..test_strategy()
         }
         .apply(
             CompactionRequest::new(shared(transcript), CompactionReason::Manual),
@@ -5088,6 +5216,7 @@ mod tests {
                 },
                 CompactionPipeline::new().with_strategy(SummarizeForContinuation {
                     recent_tokens: usize::MAX,
+                    ..test_strategy()
                 }),
             )
             .with_backend(FixedBackend),
@@ -5258,6 +5387,7 @@ mod tests {
         let mut context = CompactionContext::new().with_backend(&backend);
         let result = SummarizeForContinuation {
             recent_tokens: usize::MAX,
+            ..test_strategy()
         }
         .apply(
             CompactionRequest::new(shared(transcript), CompactionReason::TranscriptTooLong),

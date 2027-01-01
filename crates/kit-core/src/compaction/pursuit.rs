@@ -94,13 +94,20 @@ impl AutomaticCompactor {
     }
 }
 
+pub(super) fn pinned_direction(item: &Item) -> impl DoubleEndedIterator<Item = &str> {
+    item.metadata
+        .get(DIRECTION)
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+}
+
 pub(super) fn direction<'a>(history: impl IntoIterator<Item = &'a Item>) -> Vec<String> {
     let mut messages = Vec::new();
     for item in history {
         if is_compaction_summary(item) {
-            if let Some(values) = item.metadata.get(DIRECTION).and_then(|v| v.as_array()) {
-                messages.extend(values.iter().filter_map(|v| v.as_str()).map(str::to_owned));
-            }
+            messages.extend(pinned_direction(item).map(str::to_owned));
         } else if item.kind == ItemKind::User && manual_message(item).is_none() {
             for part in &item.parts {
                 if let Part::Text(text) = part {
@@ -240,14 +247,9 @@ fn worker_context(history: &[Arc<Item>]) -> Vec<Arc<Item>> {
     let mut fresh = Vec::new();
     for item in history {
         if is_compaction_summary(item) {
-            if let Some(values) = item.metadata.get(DIRECTION).and_then(|v| v.as_array()) {
-                fresh.extend(
-                    values
-                        .iter()
-                        .filter_map(|v| v.as_str())
-                        .map(|text| Arc::new(Item::text(ItemKind::User, text))),
-                );
-            }
+            fresh.extend(
+                pinned_direction(item).map(|text| Arc::new(Item::text(ItemKind::User, text))),
+            );
             let parts = attachments(item);
             if !parts.is_empty() {
                 fresh.push(Item::new(ItemKind::User, parts).into());
