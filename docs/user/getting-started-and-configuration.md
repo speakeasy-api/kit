@@ -50,10 +50,8 @@ OpenAI and MCP use one selected credential backend. The default is process-local
 `memory`, but standalone OpenAI login rejects it; select persistent `keychain` or
 `file` storage, including `--credential-dir` when selecting `file`.
 
-Kit refreshes your credentials automatically. Subscription connections are managed
-automatically and require no additional configuration. Kit retries temporary failures
-when it is safe to do so; if a request fails, it reports the error rather than risk
-silently repeating an accepted request.
+Kit refreshes your credentials automatically. Subscription connections require no
+additional configuration.
 
 Run `/effort` in the TUI to see the reasoning levels Kit supports for the selected
 subscription model. For example, if the picker lists `xhigh`, use `/effort xhigh`

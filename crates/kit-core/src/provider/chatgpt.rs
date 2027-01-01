@@ -1227,6 +1227,19 @@ impl OpenAiSubscriptionAdapter {
 // shortened idle timeout of a small budget, and the budget still ends the request.
 const PROGRESS_TIMEOUT: Duration = Duration::from_secs(300);
 
+// A stuck response looks like quiet reasoning, so a second copy races it instead of
+// replacing it. Healthy requests stayed quiet for up to 109 s at medium effort, 162 s
+// at high and 236 s above it, where a copy would come too late to be worth sending.
+fn hedge_delay(effort: Option<ReasoningEffort>) -> Option<Duration> {
+    match effort {
+        Some(ReasoningEffort::Low | ReasoningEffort::Medium) => Some(Duration::from_secs(120)),
+        Some(ReasoningEffort::High | ReasoningEffort::ProviderDefault) | None => {
+            Some(Duration::from_secs(180))
+        }
+        Some(ReasoningEffort::Custom(_)) => None,
+    }
+}
+
 // Keep subscription transport policy private; other providers retain their defaults.
 fn subscription_responses_config(
     endpoint: &str,
@@ -1240,6 +1253,7 @@ fn subscription_responses_config(
         .with_endpoint(endpoint)
         .with_transport(OpenAIResponsesTransport::Auto)
         .with_progress_timeouts(Some(progress_timeout), Some(progress_timeout))
+        .with_hedge_delay(hedge_delay(None))
         .with_websocket_no_proxy(true)
         .with_originator("kit")
         .with_user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))
@@ -1252,9 +1266,16 @@ fn subscription_responses_config(
         })
         .with_resilience(resilience);
     if let Some(effort) = reasoning_effort {
-        config = config.with_reasoning_effort(effort.wire_id());
+        config = with_effort(config, effort);
     }
     config
+}
+
+// Discovery can supply the effort after startup, and the hedge delay depends on it.
+fn with_effort(config: OpenAIResponsesConfig, effort: ReasoningEffort) -> OpenAIResponsesConfig {
+    config
+        .with_reasoning_effort(effort.wire_id())
+        .with_hedge_delay(hedge_delay(Some(effort)))
 }
 
 // Only the session's authenticated discovery worker publishes these values.
@@ -1720,10 +1741,7 @@ impl ModelSession for OpenAiSubscriptionSession {
             && let Some(discovered) = self.context_window.value.get()
         {
             if let Some(effort) = discovered.hint {
-                let config = pending
-                    .config
-                    .clone()
-                    .with_reasoning_effort(effort.wire_id());
+                let config = with_effort(pending.config.clone(), effort);
                 let adapter = OpenAIResponsesAdapter::with_client(config, pending.client.clone());
                 let mut inner = adapter.start_session(pending.session.clone()).await?;
                 inner.set_retry_observer(pending.retry_observer.clone());
@@ -2935,6 +2953,32 @@ mod tests {
             previous_wire = Some(wire);
             assert_eq!(serde_json::to_value(&request.transcript).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn second_copy_starts_before_the_first_times_out() {
+        for effort in [
+            None,
+            Some(ReasoningEffort::ProviderDefault),
+            Some(ReasoningEffort::Low),
+            Some(ReasoningEffort::Medium),
+            Some(ReasoningEffort::High),
+        ] {
+            assert!(hedge_delay(effort).is_some_and(|delay| delay < PROGRESS_TIMEOUT));
+        }
+    }
+
+    #[test]
+    fn effort_found_after_startup_updates_the_hedge_delay() {
+        let config = OpenAIResponsesConfig::chatgpt_private(
+            "gpt-5.4",
+            Authentication::bearer("loopback-only"),
+        )
+        .with_hedge_delay(hedge_delay(None));
+        assert!(format!("{config:?}").contains("hedge_delay: Some(180s)"));
+        let xhigh = ReasoningEffort::try_from("xhigh".to_owned()).unwrap();
+        let config = with_effort(config, xhigh);
+        assert!(format!("{config:?}").contains("hedge_delay: None"));
     }
 
     #[test]
